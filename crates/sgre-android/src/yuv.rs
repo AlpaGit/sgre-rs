@@ -1,11 +1,45 @@
-//! Tightly packed planar YUV420p (I420) frame unpacking for Android `AMediaCodec` output buffers
-//! and PCM stereo mixdown helpers.
+//! Tightly packed NV12 and planar YUV420p (I420) frame unpacking for Android `AMediaCodec`
+//! output buffers, plus PCM stereo mixdown helpers.
 //!
-//! `m2-render` renders video directly from 3 `R8Unorm` planes (`Y`, `U`, `V`), so unpacking both
-//! `COLOR_FormatYUV420SemiPlanar` (NV12) and `COLOR_FormatYUV420Planar` (I420) hardware surfaces
-//! into a recycled [`Yuv420Frame`] performs zero steady-state allocations.
+//! Hardware Android decoders (Adreno/Mali/Exynos/MediaTek Codec2) almost universally emit
+//! semi-planar NV12 (`COLOR_FormatYUV420SemiPlanar` / `COLOR_FormatYUV420Flexible`).
+//! [`pack_nv12_contiguous`] copies `Y` and interleaved `UV` using contiguous `copy_from_slice`
+//! (NEON `memcpy`, zero scalar per-byte deinterleaving on uncached DMA buffers) directly into
+//! a recycled [`Nv12Frame`] uploaded to `m2-render`'s native 2-plane `R8Unorm` + `Rg8Unorm`
+//! pipeline (`Renderer::upload_movie_nv12`).
+//!
+//! Planar I420 decoders fall back cleanly to [`unpack_i420_to_i420`] +
+//! `Renderer::upload_movie_yuv420`.
 
-/// One decoded YUV420p video frame with 3 tightly packed planes (`Y`, `U`, `V`).
+/// One decoded NV12 video frame (`Y` `W x H` + interleaved `UV` `(W/2)*2 x (H/2)`).
+#[derive(Debug, Default)]
+pub struct Nv12Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pts_us: i64,
+    pub y: Vec<u8>,
+    pub uv: Vec<u8>,
+}
+
+impl Nv12Frame {
+    /// Ensures `y` and `uv` hold exact tightly packed NV12 byte counts, reusing capacity.
+    pub fn prepare(&mut self, width: u32, height: u32) {
+        let w = width & !1;
+        let h = height & !1;
+        let y_len = (w as usize).saturating_mul(h as usize);
+        let uv_len = (w as usize).saturating_mul((h / 2) as usize);
+        self.width = w;
+        self.height = h;
+        if self.y.len() != y_len {
+            self.y.resize(y_len, 16);
+        }
+        if self.uv.len() != uv_len {
+            self.uv.resize(uv_len, 128);
+        }
+    }
+}
+
+/// One decoded planar YUV420p (I420) video frame with 3 tightly packed planes (`Y`, `U`, `V`).
 #[derive(Debug, Default)]
 pub struct Yuv420Frame {
     pub width: u32,
@@ -37,6 +71,63 @@ impl Yuv420Frame {
     }
 }
 
+/// Recycled decoded video frame passed between the MediaNDK decoder thread and `m2-render`.
+#[derive(Debug)]
+pub enum VideoFrame {
+    /// Native 2-plane NV12 (`R8Unorm` Y + `Rg8Unorm` UV), zero CPU UV deinterleaving.
+    Nv12(Nv12Frame),
+    /// Planar 3-plane I420 fallback (`R8Unorm` Y, U, V).
+    I420(Yuv420Frame),
+}
+
+impl Default for VideoFrame {
+    fn default() -> Self {
+        Self::Nv12(Nv12Frame::default())
+    }
+}
+
+impl VideoFrame {
+    #[inline]
+    pub const fn pts_us(&self) -> i64 {
+        match self {
+            Self::Nv12(f) => f.pts_us,
+            Self::I420(f) => f.pts_us,
+        }
+    }
+
+    #[inline]
+    pub fn set_pts_us(&mut self, pts_us: i64) {
+        match self {
+            Self::Nv12(f) => f.pts_us = pts_us,
+            Self::I420(f) => f.pts_us = pts_us,
+        }
+    }
+
+    /// Borrows this recycled slot as an [`Nv12Frame`], converting in-place only on format change.
+    pub fn as_nv12_mut(&mut self) -> &mut Nv12Frame {
+        if !matches!(self, Self::Nv12(_)) {
+            *self = Self::Nv12(Nv12Frame::default());
+        }
+        match self {
+            Self::Nv12(f) => f,
+            // INVARIANT: Just ensured `self` is `Self::Nv12`.
+            Self::I420(_) => unreachable!(),
+        }
+    }
+
+    /// Borrows this recycled slot as a [`Yuv420Frame`], converting in-place only on format change.
+    pub fn as_i420_mut(&mut self) -> &mut Yuv420Frame {
+        if !matches!(self, Self::I420(_)) {
+            *self = Self::I420(Yuv420Frame::default());
+        }
+        match self {
+            Self::I420(f) => f,
+            // INVARIANT: Just ensured `self` is `Self::I420`.
+            Self::Nv12(_) => unreachable!(),
+        }
+    }
+}
+
 /// Hardware decoder output surface geometry (stride, slice height, visible crop rectangle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceLayout {
@@ -47,6 +138,76 @@ pub struct SurfaceLayout {
     pub crop_top: usize,
     pub crop_width: usize,
     pub crop_height: usize,
+}
+
+/// Copies a contiguous NV12 (`Y` followed at `y_stride * slice_height` by interleaved `UV`)
+/// hardware output buffer into a tightly packed [`Nv12Frame`] using only contiguous `copy_from_slice`
+/// (single memcpy per plane when unstrided/uncropped, row-by-row memcpy otherwise).
+///
+/// Falls back to `fallback_slice_height` if the decoder reports an aligned `slice-height` larger
+/// than the actual output buffer size.
+pub fn pack_nv12_contiguous(
+    src: &[u8],
+    layout: SurfaceLayout,
+    fallback_slice_height: usize,
+    dst: &mut Nv12Frame,
+) -> bool {
+    let crop_left = layout.crop_left & !1;
+    let crop_top = layout.crop_top & !1;
+    let width = layout.crop_width & !1;
+    let height = layout.crop_height & !1;
+    if width == 0 || height == 0 || layout.y_stride < crop_left + width {
+        return false;
+    }
+    let uv_h = height / 2;
+    let uv_top = crop_top / 2;
+    if layout.uv_stride < crop_left + width {
+        return false;
+    }
+
+    let uv_needed = (uv_top + uv_h - 1)
+        .checked_mul(layout.uv_stride)
+        .and_then(|o| o.checked_add(crop_left + width));
+    let Some(uv_needed) = uv_needed else {
+        return false;
+    };
+
+    let primary_slice_h = layout.slice_height.max(crop_top + height);
+    let uv_offset = match layout.y_stride.checked_mul(primary_slice_h) {
+        Some(off) if off.saturating_add(uv_needed) <= src.len() => off,
+        _ => {
+            let fb = fallback_slice_height.max(crop_top + height);
+            match layout.y_stride.checked_mul(fb) {
+                Some(off) if off.saturating_add(uv_needed) <= src.len() => off,
+                _ => return false,
+            }
+        }
+    };
+
+    dst.prepare(width as u32, height as u32);
+
+    if crop_left == 0 && layout.y_stride == width {
+        let start = crop_top * width;
+        dst.y.copy_from_slice(&src[start..start + width * height]);
+    } else {
+        for row in 0..height {
+            let src_off = (crop_top + row) * layout.y_stride + crop_left;
+            let dst_off = row * width;
+            dst.y[dst_off..dst_off + width].copy_from_slice(&src[src_off..src_off + width]);
+        }
+    }
+
+    if crop_left == 0 && layout.uv_stride == width {
+        let start = uv_offset + uv_top * width;
+        dst.uv.copy_from_slice(&src[start..start + width * uv_h]);
+    } else {
+        for row in 0..uv_h {
+            let src_off = uv_offset + (uv_top + row) * layout.uv_stride + crop_left;
+            let dst_off = row * width;
+            dst.uv[dst_off..dst_off + width].copy_from_slice(&src[src_off..src_off + width]);
+        }
+    }
+    true
 }
 
 /// Unpacks a contiguous NV12 (semi-planar `Y` then interleaved `UV`) hardware output buffer into
@@ -224,6 +385,70 @@ pub fn mixdown_f32_le_to_stereo(raw: &[u8], channels: u16, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_nv12_contiguous_handles_stride_slice_height_crop_and_fallback() {
+        // 8x6 surface, stride=12, slice_height=8, crop (2,2) 4x4.
+        let stride = 12usize;
+        let slice_h = 8usize;
+        let mut raw = vec![0u8; stride * slice_h + stride * (slice_h / 2)];
+        for r in 0..6 {
+            for c in 0..8 {
+                raw[r * stride + c] = (r * 10 + c) as u8;
+            }
+        }
+        let uv_base = stride * slice_h;
+        for r in 0..3 {
+            for c in 0..4 {
+                raw[uv_base + r * stride + c * 2] = (100 + r * 10 + c) as u8;
+                raw[uv_base + r * stride + c * 2 + 1] = (200 + r * 10 + c) as u8;
+            }
+        }
+
+        let layout = SurfaceLayout {
+            y_stride: stride,
+            slice_height: slice_h,
+            uv_stride: stride,
+            crop_left: 2,
+            crop_top: 2,
+            crop_width: 4,
+            crop_height: 4,
+        };
+        let mut frame = Nv12Frame::default();
+        assert!(pack_nv12_contiguous(&raw, layout, 6, &mut frame));
+        assert_eq!((frame.width, frame.height), (4, 4));
+        assert_eq!(
+            frame.y,
+            [
+                22, 23, 24, 25, 32, 33, 34, 35, 42, 43, 44, 45, 52, 53, 54, 55
+            ]
+        );
+        assert_eq!(frame.uv, [111, 211, 112, 212, 121, 221, 122, 222]);
+
+        // Unstrided fast path with overstated slice_height quirk.
+        let tight_w = 4usize;
+        let tight_h = 4usize;
+        let mut tight = vec![0u8; tight_w * tight_h + tight_w * (tight_h / 2)];
+        tight[..tight_w * tight_h].fill(77);
+        tight[tight_w * tight_h..].fill(144);
+        let tight_layout = SurfaceLayout {
+            y_stride: tight_w,
+            slice_height: 32,
+            uv_stride: tight_w,
+            crop_left: 0,
+            crop_top: 0,
+            crop_width: tight_w,
+            crop_height: tight_h,
+        };
+        assert!(pack_nv12_contiguous(
+            &tight,
+            tight_layout,
+            tight_h,
+            &mut frame
+        ));
+        assert!(frame.y.iter().all(|&b| b == 77));
+        assert!(frame.uv.iter().all(|&b| b == 144));
+    }
 
     #[test]
     fn unpack_nv12_deinterleaves_uv_with_stride_and_crop() {

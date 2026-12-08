@@ -5,13 +5,15 @@
 //! string format keys so linking against NDK API 26 (`min_sdk = 26`) requires zero Java/JNI
 //! overhead. On Android API 28+ (Android 9 through 16+), dynamically resolves `AMediaDataSource_*`
 //! and `AMediaExtractor_setDataSourceCustom` via `libc::dlsym` to stream:
-//! - Remote decrypted WebM files (`<pack_url>/<movie_path>?v=<sha256>`) over HTTP 206 Range via
-//!   [`HttpRangeStream`].
+//! - Remote decrypted WebM files (`<pack_url>/<movie_path>?v=<sha256>`) over async 4 MiB ring
+//!   HTTP 206 Range read-ahead via [`HttpRangeStream`].
 //! - Local encrypted `movie/*.webm` files on-the-fly via [`MkvDecryptKey`] without writing any
 //!   decrypted bytes to disk.
 //!
-//! On API 26-27 (or servers without HTTP Range support), falls back cleanly to streaming into an
-//! unlinked temp file passed to `AMediaExtractor_setDataSourceFd`.
+//! Output frames stay in native NV12 (`VideoFrame::Nv12`, contiguous NEON `memcpy` with zero CPU
+//! UV deinterleaving) whenever the hardware decoder outputs semi-planar/flexible YUV420, falling
+//! back cleanly to planar I420 (`VideoFrame::I420`) if needed. Audio and video drains are fully
+//! decoupled so neither blocks the other, backed by a recycled 10-frame anti-jitter pool.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
@@ -20,7 +22,7 @@ use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -31,8 +33,8 @@ use m2_audio::PcmRingProducer;
 
 use crate::http_vfs::{HttpRangeStream, download_url_to_temp_file};
 use crate::yuv::{
-    SurfaceLayout, Yuv420Frame, mixdown_f32_le_to_stereo, mixdown_i16_le_to_stereo,
-    unpack_i420_to_i420, unpack_nv12_to_i420,
+    SurfaceLayout, VideoFrame, mixdown_f32_le_to_stereo, mixdown_i16_le_to_stereo,
+    pack_nv12_contiguous, unpack_i420_to_i420,
 };
 
 type MediaStatus = i32;
@@ -50,6 +52,10 @@ const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
 
 /// 2 MiB minimum input buffer size for 1080p VP9 keyframes on MediaTek/Qualcomm Codec2 decoders.
 const MIN_VIDEO_MAX_INPUT_SIZE: i32 = 2 * 1024 * 1024;
+/// Anti-jitter video frame queue capacity (10 recycled frames ~= 166 ms cushion at 60 fps).
+const FRAME_POOL_CAPACITY: usize = 10;
+/// Maximum input packets pumped into MediaCodec per loop iteration to keep HW pipelines saturated.
+const FEED_BURST_PACKETS: usize = 8;
 
 // Android MediaCodecInfo.CodecCapabilities color formats.
 const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
@@ -172,12 +178,14 @@ unsafe extern "C" {
     fn AMediaFormat_setInt32(fmt: *mut AMediaFormat, name: *const c_char, value: i32);
 }
 
-// --- Runtime-resolved API 28+ AMediaDataSource symbols ---
+// --- Runtime-resolved API 28+ AMediaDataSource and codec diagnostic symbols ---
 
 type AMediaDataSourceReadAt =
     unsafe extern "C" fn(*mut c_void, libc::off64_t, *mut c_void, usize) -> libc::ssize_t;
 type AMediaDataSourceGetSize = unsafe extern "C" fn(*mut c_void) -> libc::ssize_t;
 type AMediaDataSourceClose = unsafe extern "C" fn(*mut c_void);
+type AMediaCodecGetName = unsafe extern "C" fn(*mut AMediaCodec, *mut *mut c_char) -> MediaStatus;
+type AMediaCodecReleaseName = unsafe extern "C" fn(*mut AMediaCodec, *mut c_char);
 
 #[derive(Clone, Copy)]
 struct DataSourceApi {
@@ -189,6 +197,7 @@ struct DataSourceApi {
     set_close: unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceClose),
     set_data_source_custom:
         unsafe extern "C" fn(*mut AMediaExtractor, *mut AMediaDataSource) -> MediaStatus,
+    codec_get_name: Option<(AMediaCodecGetName, AMediaCodecReleaseName)>,
 }
 
 fn data_source_api() -> Option<&'static DataSourceApi> {
@@ -229,6 +238,17 @@ fn data_source_api() -> Option<&'static DataSourceApi> {
                 return None;
             }
 
+            let p_get_name = lookup(c"AMediaCodec_getName");
+            let p_rel_name = lookup(c"AMediaCodec_releaseName");
+            let codec_get_name = if !p_get_name.is_null() && !p_rel_name.is_null() {
+                Some((
+                    std::mem::transmute::<*mut c_void, AMediaCodecGetName>(p_get_name),
+                    std::mem::transmute::<*mut c_void, AMediaCodecReleaseName>(p_rel_name),
+                ))
+            } else {
+                None
+            };
+
             Some(DataSourceApi {
                 new: std::mem::transmute::<
                     *mut c_void,
@@ -261,6 +281,7 @@ fn data_source_api() -> Option<&'static DataSourceApi> {
                         *mut AMediaDataSource,
                     ) -> MediaStatus,
                 >(p_set_custom),
+                codec_get_name,
             })
         }
     })
@@ -510,6 +531,20 @@ impl CodecGuard {
         self.ptr.as_ptr()
     }
 
+    fn name(&self) -> Option<String> {
+        let (get_name, rel_name) = data_source_api()?.codec_get_name?;
+        let mut raw: *mut c_char = ptr::null_mut();
+        // SAFETY: Valid `AMediaCodec*`; `raw` is released via `AMediaCodec_releaseName`.
+        unsafe {
+            if get_name(self.as_ptr(), &mut raw) != AMEDIA_OK || raw.is_null() {
+                return None;
+            }
+            let out = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            rel_name(self.as_ptr(), raw);
+            Some(out)
+        }
+    }
+
     fn start(&mut self) -> Result<()> {
         // SAFETY: Configured `AMediaCodec*`.
         check_status("AMediaCodec_start", unsafe {
@@ -615,10 +650,7 @@ pub enum AndroidMovieSource {
 
 /// Event emitted from the background MediaNDK decoder thread to the main render loop.
 pub enum DecoderEvent {
-    Frame {
-        frame: Yuv420Frame,
-        duration_ms: f64,
-    },
+    Frame { frame: VideoFrame, duration_ms: f64 },
     Looped,
     Ended,
     Failed(String),
@@ -629,15 +661,15 @@ pub struct AndroidMovieWorker {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     events_rx: Option<Receiver<DecoderEvent>>,
-    recycle_tx: SyncSender<Yuv420Frame>,
+    recycle_tx: SyncSender<VideoFrame>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl AndroidMovieWorker {
-    /// Spawns a background MediaNDK decoder for `source`.
+    /// Spawns a background MediaNDK decoder for `source` with a recycled 10-frame anti-jitter pool.
     ///
     /// Decoded stereo `f32` PCM samples from Opus tracks are pushed directly into
-    /// `audio_producer` (48 kHz stereo); decoded video frames arrive on [`Self::try_recv`].
+    /// `audio_producer` (48 kHz stereo); decoded NV12/I420 frames arrive on [`Self::try_recv`].
     pub fn spawn(
         source: AndroidMovieSource,
         looping: bool,
@@ -645,8 +677,8 @@ impl AndroidMovieWorker {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let (events_tx, events_rx) = mpsc::sync_channel::<DecoderEvent>(4);
-        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Yuv420Frame>(4);
+        let (events_tx, events_rx) = mpsc::sync_channel::<DecoderEvent>(FRAME_POOL_CAPACITY);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<VideoFrame>(FRAME_POOL_CAPACITY + 2);
 
         let bg_stop = Arc::clone(&stop);
         let bg_paused = Arc::clone(&paused);
@@ -688,8 +720,8 @@ impl AndroidMovieWorker {
         }
     }
 
-    /// Returns a previously consumed [`Yuv420Frame`] buffer back to the decoder thread for reuse.
-    pub fn recycle(&self, frame: Yuv420Frame) {
+    /// Returns a previously consumed [`VideoFrame`] buffer back to the decoder thread for reuse.
+    pub fn recycle(&self, frame: VideoFrame) {
         let _ = self.recycle_tx.try_send(frame);
     }
 }
@@ -697,7 +729,7 @@ impl AndroidMovieWorker {
 impl Drop for AndroidMovieWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Drop receiver first so any blocked `events_tx.send` unblocks immediately.
+        // Drop receiver first so any pending channel send unblocks immediately.
         self.events_rx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -819,10 +851,14 @@ impl MediaNdkSession {
         }
 
         let has_audio = audio_codec.is_some();
+        let codec_name = video_codec.name();
         tracing::info!(
             video_mime = %v_mime,
+            codec_name = codec_name.as_deref().unwrap_or("unknown"),
             width = video_fmt.crop_width,
             height = video_fmt.crop_height,
+            color_format = video_fmt.color_format,
+            nv12_fast_path = !video_fmt.is_planar_i420(),
             duration_ms,
             has_audio,
             "Android MediaNDK WebM decoder opened"
@@ -873,8 +909,9 @@ impl MediaNdkSession {
         Ok(())
     }
 
-    fn feed_inputs(&mut self) -> Result<()> {
-        for _ in 0..4 {
+    fn feed_inputs(&mut self) -> Result<bool> {
+        let mut fed_any = false;
+        for _ in 0..FEED_BURST_PACKETS {
             if self.extractor_eof {
                 break;
             }
@@ -942,6 +979,7 @@ impl MediaNdkSession {
             })?;
             // SAFETY: Valid extractor.
             unsafe { AMediaExtractor_advance(self.extractor.as_ptr()) };
+            fed_any = true;
         }
 
         if self.extractor_eof {
@@ -960,6 +998,7 @@ impl MediaNdkSession {
                         )
                     })?;
                     self.video_eos_in = true;
+                    fed_any = true;
                 }
             }
             if !self.audio_eos_in
@@ -979,13 +1018,14 @@ impl MediaNdkSession {
                         )
                     })?;
                     self.audio_eos_in = true;
+                    fed_any = true;
                 }
             }
         }
-        Ok(())
+        Ok(fed_any)
     }
 
-    fn drain_video(&mut self, frame_out: &mut Yuv420Frame, timeout_us: i64) -> Result<bool> {
+    fn drain_video(&mut self, frame_out: &mut VideoFrame, timeout_us: i64) -> Result<bool> {
         let mut info = AMediaCodecBufferInfo::default();
         // SAFETY: Valid started video codec.
         let status = unsafe {
@@ -1034,9 +1074,11 @@ impl MediaNdkSession {
                                     crop_width: vfmt.crop_width,
                                     crop_height: vfmt.crop_height,
                                 };
-                                unpack_i420_to_i420(raw, layout, vfmt.height, frame_out)
-                                    || unpack_i420_to_i420(raw, layout, tight_h, frame_out)
+                                let dst = frame_out.as_i420_mut();
+                                unpack_i420_to_i420(raw, layout, vfmt.height, dst)
+                                    || unpack_i420_to_i420(raw, layout, tight_h, dst)
                             } else {
+                                // Native NV12 fast path: contiguous NEON memcpy, zero UV deinterleaving.
                                 let layout = SurfaceLayout {
                                     y_stride: vfmt.stride,
                                     slice_height: vfmt.slice_height,
@@ -1046,11 +1088,12 @@ impl MediaNdkSession {
                                     crop_width: vfmt.crop_width,
                                     crop_height: vfmt.crop_height,
                                 };
-                                unpack_nv12_to_i420(raw, layout, vfmt.height, frame_out)
-                                    || unpack_nv12_to_i420(raw, layout, tight_h, frame_out)
+                                let dst = frame_out.as_nv12_mut();
+                                pack_nv12_contiguous(raw, layout, vfmt.height, dst)
+                                    || pack_nv12_contiguous(raw, layout, tight_h, dst)
                             };
                             if ok {
-                                frame_out.pts_us = info.presentation_time_us;
+                                frame_out.set_pts_us(info.presentation_time_us);
                                 produced = true;
                             }
                         }
@@ -1144,10 +1187,14 @@ fn run_decoder_loop(
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     events_tx: &SyncSender<DecoderEvent>,
-    recycle_rx: &Receiver<Yuv420Frame>,
+    recycle_rx: &Receiver<VideoFrame>,
 ) -> Result<()> {
     let mut session = MediaNdkSession::open(&source, audio_producer.is_some(), Arc::clone(&stop))?;
-    let mut audio_scratch = Vec::<f32>::with_capacity(4096);
+    // Reused audio PCM scratch + non-blocking backlog cursor so audio never stalls video decoding.
+    let mut pending_audio = Vec::<f32>::with_capacity(8192);
+    let mut pending_audio_offset = 0usize;
+    // Non-blocking video event slot so a full video queue never starves audio output.
+    let mut pending_video_evt: Option<DecoderEvent> = None;
 
     while !stop.load(Ordering::Acquire) {
         if paused.load(Ordering::Acquire) {
@@ -1155,63 +1202,102 @@ fn run_decoder_loop(
             continue;
         }
 
-        if session.video_eos_out && session.audio_eos_out {
+        let mut progressed = false;
+
+        // 1. Flush any pending video event without blocking audio.
+        if let Some(evt) = pending_video_evt.take() {
+            match events_tx.try_send(evt) {
+                Ok(()) => progressed = true,
+                Err(TrySendError::Full(evt)) => {
+                    pending_video_evt = Some(evt);
+                }
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+
+        // 2. Flush any pending audio tail into the lock-free PCM ring without sleeping.
+        if pending_audio_offset < pending_audio.len()
+            && let Some(prod) = audio_producer.as_mut()
+        {
+            let pushed = prod.push_interleaved_f32(&pending_audio[pending_audio_offset..]);
+            if pushed > 0 {
+                pending_audio_offset += pushed * 2;
+                progressed = true;
+            }
+            if pending_audio_offset >= pending_audio.len() {
+                pending_audio.clear();
+                pending_audio_offset = 0;
+            }
+        }
+
+        // 3. Handle end-of-stream once pending video/audio backlogs are drained.
+        if session.video_eos_out
+            && session.audio_eos_out
+            && pending_video_evt.is_none()
+            && pending_audio_offset >= pending_audio.len()
+        {
             if looping {
                 session.seek_start()?;
-                if events_tx.send(DecoderEvent::Looped).is_err() {
-                    break;
-                }
+                pending_audio.clear();
+                pending_audio_offset = 0;
+                pending_video_evt = Some(DecoderEvent::Looped);
                 continue;
             }
             let _ = events_tx.send(DecoderEvent::Ended);
             break;
         }
 
-        session.feed_inputs()?;
+        // 4. Keep hardware decoder input queues saturated (up to 8 packets per pump).
+        if session.feed_inputs()? {
+            progressed = true;
+        }
 
-        // Drain audio first so Opus PCM never starves behind video decoding.
-        if !session.audio_eos_out
-            && session.drain_audio(&mut audio_scratch, 0)?
-            && let Some(prod) = audio_producer.as_mut()
-        {
-            let mut offset = 0usize;
-            while offset < audio_scratch.len() && !stop.load(Ordering::Acquire) {
-                if paused.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
+        // 5. Drain all immediately available audio buffers (non-blocking) whenever ring has room.
+        if !session.audio_eos_out && pending_audio_offset >= pending_audio.len() {
+            for _ in 0..8 {
+                if !session.drain_audio(&mut pending_audio, 0)? {
+                    break;
                 }
-                let pushed_frames = prod.push_interleaved_f32(&audio_scratch[offset..]);
-                offset += pushed_frames * 2;
-                if pushed_frames == 0 {
-                    thread::sleep(Duration::from_millis(4));
+                progressed = true;
+                if let Some(prod) = audio_producer.as_mut() {
+                    let pushed = prod.push_interleaved_f32(&pending_audio);
+                    let pushed_samples = pushed * 2;
+                    if pushed_samples >= pending_audio.len() {
+                        pending_audio.clear();
+                        pending_audio_offset = 0;
+                    } else {
+                        pending_audio_offset = pushed_samples;
+                        // Audio ring is temporarily full; stop draining audio and continue video.
+                        break;
+                    }
+                } else {
+                    pending_audio.clear();
+                    pending_audio_offset = 0;
                 }
             }
         }
 
-        if !session.video_eos_out {
+        // 6. Drain video output whenever our non-blocking video slot is free.
+        if !session.video_eos_out && pending_video_evt.is_none() {
             let mut frame = recycle_rx.try_recv().unwrap_or_default();
-            let timeout_us = if session.audio_eos_out { 4_000 } else { 2_000 };
+            // Non-blocking poll when other work progressed, brief 1 ms wait when idle.
+            let timeout_us = if progressed { 0 } else { 1_000 };
             if session.drain_video(&mut frame, timeout_us)? {
                 let evt = DecoderEvent::Frame {
                     frame,
                     duration_ms: session.duration_ms,
                 };
-                if events_tx.send(evt).is_err() {
-                    break;
+                match events_tx.try_send(evt) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(evt)) => {
+                        pending_video_evt = Some(evt);
+                    }
+                    Err(TrySendError::Disconnected(_)) => break,
                 }
             }
-        } else if !session.audio_eos_out
-            && session.drain_audio(&mut audio_scratch, 4_000)?
-            && let Some(prod) = audio_producer.as_mut()
-        {
-            let mut offset = 0usize;
-            while offset < audio_scratch.len() && !stop.load(Ordering::Acquire) {
-                let pushed_frames = prod.push_interleaved_f32(&audio_scratch[offset..]);
-                offset += pushed_frames * 2;
-                if pushed_frames == 0 {
-                    thread::sleep(Duration::from_millis(4));
-                }
-            }
+        } else if !progressed {
+            // Video queue full and audio ring full/idle: short sleep avoids busy-spinning CPU.
+            thread::sleep(Duration::from_millis(2));
         }
     }
     Ok(())
@@ -1284,19 +1370,25 @@ fn open_extractor(
     }
 }
 
+/// Configures and starts the Android hardware video decoder with real-time priority (`priority=0`)
+/// and high-speed operating rate (`operating-rate=120`) for smooth 1080p60 VP9 decoding, falling
+/// back gracefully if a device driver rejects real-time hints or flexible color formats.
 fn configure_and_start_video_codec(
     extractor: &ExtractorGuard,
     track_idx: usize,
     mime: &str,
 ) -> Result<CodecGuard> {
     let attempts = [
-        Some(COLOR_FORMAT_YUV420_FLEXIBLE),
-        None,
-        Some(COLOR_FORMAT_YUV420_SEMI_PLANAR),
-        Some(COLOR_FORMAT_YUV420_PLANAR),
+        (Some(COLOR_FORMAT_YUV420_FLEXIBLE), true),
+        (Some(COLOR_FORMAT_YUV420_SEMI_PLANAR), true),
+        (None, true),
+        (Some(COLOR_FORMAT_YUV420_FLEXIBLE), false),
+        (None, false),
+        (Some(COLOR_FORMAT_YUV420_SEMI_PLANAR), false),
+        (Some(COLOR_FORMAT_YUV420_PLANAR), false),
     ];
     let mut last_err = anyhow!("AMediaCodec_configure(video) failed");
-    for color_fmt in attempts {
+    for (color_fmt, realtime_hints) in attempts {
         let mut codec = CodecGuard::create_decoder(mime)?;
         // SAFETY: Valid extractor and track index.
         let fmt = FormatGuard::from_raw(unsafe {
@@ -1308,6 +1400,11 @@ fn configure_and_start_video_codec(
             .unwrap_or(0)
             .max(MIN_VIDEO_MAX_INPUT_SIZE);
         fmt.set_i32(c"max-input-size", max_input);
+        if realtime_hints {
+            // Request real-time hardware scheduling (priority 0) and 120 fps operating headroom.
+            fmt.set_i32(c"priority", 0);
+            fmt.set_i32(c"operating-rate", 120);
+        }
         if let Some(cf) = color_fmt {
             fmt.set_i32(c"color-format", cf);
         }

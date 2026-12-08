@@ -3,9 +3,13 @@
 //!
 //! On Android (`target_os = "android"`), drives hardware `libmediandk.so` (`AMediaExtractor` +
 //! `AMediaCodec` `video/x-vnd.on2.vp9` + `audio/opus`) streaming directly from either the remote
-//! HTTP pack (`<pack_url>/<movie_path>?v=<sha256>`) or local encrypted `movie/*.webm`.
-//! If opening or decoding ever fails, immediately reports `finished = true` to `Host` so
-//! visual novel scripts never stall.
+//! HTTP pack (`<pack_url>/<movie_path>?v=<sha256>`) via async 4 MiB ring read-ahead or local
+//! encrypted `movie/*.webm`.
+//!
+//! Video frames upload via native 2-plane GPU NV12 (`Renderer::upload_movie_nv12`) with zero CPU
+//! UV deinterleaving (falling back to 3-plane I420 if a decoder outputs planar YUV420p). The
+//! playback clock starts only once the first decoded frame arrives so TLS/HTTP handshake latency
+//! never causes an initial frame skip burst.
 
 #[cfg(target_os = "android")]
 use std::collections::HashMap;
@@ -23,7 +27,12 @@ use crate::http_vfs::HttpPackClient;
 #[cfg(target_os = "android")]
 use crate::mediandk::{AndroidMovieSource, AndroidMovieWorker, DecoderEvent};
 #[cfg(target_os = "android")]
-use crate::yuv::Yuv420Frame;
+use crate::yuv::VideoFrame;
+
+/// Maximum lag (ms) before re-anchoring the video presentation clock to the latest decoded PTS so
+/// a transient stall resumes smoothly instead of fast-forwarding a burst of frames.
+#[cfg(target_os = "android")]
+const MAX_CLOCK_DRIFT_MS: f64 = 150.0;
 
 /// Source backend used by [`VideoManager`] to resolve `movie/*.webm` paths.
 pub enum VideoSourceBackend {
@@ -37,10 +46,14 @@ pub enum VideoSourceBackend {
 struct ActiveMovie {
     path: String,
     looping: bool,
+    /// Becomes `true` only once the first decoded frame has arrived (prevents startup skip jump).
+    clock_started: bool,
+    /// First decoded frame's presentation timestamp in microseconds (zero reference for pacing).
+    first_pts_us: Option<i64>,
     elapsed_ms: f64,
     duration_ms: f64,
     finished: bool,
-    pending_frame: Option<Yuv420Frame>,
+    pending_frame: Option<VideoFrame>,
     audio_stream_id: Option<ExternalStreamId>,
     worker: AndroidMovieWorker,
 }
@@ -86,7 +99,7 @@ impl VideoManager {
         let _ = paused;
     }
 
-    /// Synchronizes active `MovieNode`s in `host` with hardware decoders, uploads due YUV420p
+    /// Synchronizes active `MovieNode`s in `host` with hardware decoders, uploads due NV12/I420
     /// frames into `renderer`, and updates movie playback clocks in `host`.
     pub fn update(
         &mut self,
@@ -189,18 +202,23 @@ impl VideoManager {
                 continue;
             }
 
-            am.elapsed_ms += dt_ms;
+            // Advance the presentation clock ONLY after the first decoded video frame has arrived
+            // so initial TLS/HTTP/MediaCodec warmup never causes a 500 ms jump.
+            if am.clock_started {
+                am.elapsed_ms += dt_ms;
+            }
             let elapsed_us = (am.elapsed_ms * 1000.0) as i64;
-            let mut latest_due: Option<Yuv420Frame> = None;
+            let mut latest_due: Option<VideoFrame> = None;
 
             // Check any buffered lookahead frame first.
-            if let Some(pf) = am.pending_frame.as_ref()
-                && pf.pts_us <= elapsed_us
-            {
-                latest_due = am.pending_frame.take();
+            if let (Some(first_pts), Some(pf)) = (am.first_pts_us, am.pending_frame.as_ref()) {
+                let rel_pts = pf.pts_us().saturating_sub(first_pts);
+                if rel_pts <= elapsed_us {
+                    latest_due = am.pending_frame.take();
+                }
             }
 
-            // Drain newly decoded frames up to the current playback clock.
+            // Drain newly decoded frames up to the current presentation clock.
             if am.pending_frame.is_none() {
                 loop {
                     match am.worker.try_recv() {
@@ -208,15 +226,18 @@ impl VideoManager {
                             if duration_ms > 0.0 {
                                 am.duration_ms = duration_ms;
                             }
-                            if frame.pts_us <= elapsed_us || latest_due.is_none() {
+                            if !am.clock_started {
+                                am.clock_started = true;
+                                am.first_pts_us = Some(frame.pts_us());
+                                am.elapsed_ms = 0.0;
+                                latest_due = Some(frame);
+                                break;
+                            }
+                            let first_pts = am.first_pts_us.unwrap_or(0);
+                            let rel_pts = frame.pts_us().saturating_sub(first_pts);
+                            if rel_pts <= elapsed_us {
                                 if let Some(prev) = latest_due.replace(frame) {
                                     am.worker.recycle(prev);
-                                }
-                                if let Some(cur) = latest_due.as_ref()
-                                    && cur.pts_us > elapsed_us
-                                {
-                                    // First frame arrived ahead of clock: show immediately, stop pulling.
-                                    break;
                                 }
                             } else {
                                 am.pending_frame = Some(frame);
@@ -225,6 +246,11 @@ impl VideoManager {
                         }
                         Ok(DecoderEvent::Looped) => {
                             am.elapsed_ms = 0.0;
+                            am.clock_started = false;
+                            am.first_pts_us = None;
+                            if let Some(pf) = am.pending_frame.take() {
+                                am.worker.recycle(pf);
+                            }
                             if let (Some(sid), Some(ab)) = (am.audio_stream_id, audio.as_deref()) {
                                 ab.clear_movie_audio_stream(sid);
                             }
@@ -235,7 +261,11 @@ impl VideoManager {
                             break;
                         }
                         Ok(DecoderEvent::Failed(reason)) => {
-                            tracing::warn!(path = %am.path, %reason, "ending movie cleanly after decode error");
+                            tracing::warn!(
+                                path = %am.path,
+                                %reason,
+                                "ending movie cleanly after decode error"
+                            );
                             am.finished = true;
                             break;
                         }
@@ -249,16 +279,39 @@ impl VideoManager {
             }
 
             if let Some(frame) = latest_due {
-                if let Err(err) = renderer.upload_movie_yuv420(
-                    id,
-                    Some(&am.path),
-                    frame.width,
-                    frame.height,
-                    &frame.y,
-                    &frame.u,
-                    &frame.v,
-                ) {
-                    tracing::warn!(%err, path = %am.path, "YUV420p GPU upload failed");
+                // Smooth catch-up: if the decoder temporarily fell behind by > 150 ms and no
+                // future frame is queued yet, gently re-anchor the clock to the arrived frame's
+                // PTS so playback stays smooth instead of skipping a burst of frames.
+                if am.pending_frame.is_none()
+                    && let Some(first_pts) = am.first_pts_us
+                {
+                    let rel_ms = (frame.pts_us().saturating_sub(first_pts) as f64) / 1000.0;
+                    if am.elapsed_ms - rel_ms > MAX_CLOCK_DRIFT_MS {
+                        am.elapsed_ms = rel_ms;
+                    }
+                }
+
+                let upload_res = match &frame {
+                    VideoFrame::Nv12(f) => renderer.upload_movie_nv12(
+                        id,
+                        Some(&am.path),
+                        f.width,
+                        f.height,
+                        &f.y,
+                        &f.uv,
+                    ),
+                    VideoFrame::I420(f) => renderer.upload_movie_yuv420(
+                        id,
+                        Some(&am.path),
+                        f.width,
+                        f.height,
+                        &f.y,
+                        &f.u,
+                        &f.v,
+                    ),
+                };
+                if let Err(err) = upload_res {
+                    tracing::warn!(%err, path = %am.path, "movie GPU upload failed");
                 }
                 am.worker.recycle(frame);
             }
@@ -325,6 +378,8 @@ impl VideoManager {
         Some(ActiveMovie {
             path: rel_path.to_owned(),
             looping,
+            clock_started: false,
+            first_pts_us: None,
             elapsed_ms: 0.0,
             duration_ms: 0.0,
             finished: false,

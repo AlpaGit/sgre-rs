@@ -9,7 +9,7 @@ use m2_host::Vfs;
 use m2_media::{PsbImageSet, TextureSurface, TileFormat, for_each_motion_atlas};
 
 use crate::error::{RenderError, Result};
-use crate::pipeline::TextureSwizzle;
+use crate::pipeline::{SpritePipelineKind, TextureSwizzle};
 
 static NEXT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -61,13 +61,21 @@ pub struct CachedMotionAtlases {
     pub last_used_frame: u64,
 }
 
-/// Active GPU texture backing a `MovieNode` (either 3-plane YUV420p `R8Unorm` or single RGBA8).
+/// Active GPU texture backing a `MovieNode` (3-plane YUV420p, 2-plane NV12, or single RGBA8).
 pub enum MovieGpuTexture {
     Yuv420 {
         id: u64,
         tex_y: wgpu::Texture,
         tex_u: wgpu::Texture,
         tex_v: wgpu::Texture,
+        bind_group: wgpu::BindGroup,
+        width: u32,
+        height: u32,
+    },
+    Nv12 {
+        id: u64,
+        tex_y: wgpu::Texture,
+        tex_uv: wgpu::Texture,
         bind_group: wgpu::BindGroup,
         width: u32,
         height: u32,
@@ -85,28 +93,34 @@ impl MovieGpuTexture {
     #[inline]
     pub fn id(&self) -> u64 {
         match self {
-            Self::Yuv420 { id, .. } | Self::Rgba8 { id, .. } => *id,
+            Self::Yuv420 { id, .. } | Self::Nv12 { id, .. } | Self::Rgba8 { id, .. } => *id,
         }
     }
 
     #[inline]
-    pub fn is_yuv(&self) -> bool {
-        matches!(self, Self::Yuv420 { .. })
+    pub fn pipeline_kind(&self) -> SpritePipelineKind {
+        match self {
+            Self::Yuv420 { .. } => SpritePipelineKind::VideoYuv,
+            Self::Nv12 { .. } => SpritePipelineKind::VideoNv12,
+            Self::Rgba8 { .. } => SpritePipelineKind::Normal,
+        }
     }
 
     #[inline]
     pub fn bind_group(&self) -> wgpu::BindGroup {
         match self {
-            Self::Yuv420 { bind_group, .. } | Self::Rgba8 { bind_group, .. } => bind_group.clone(),
+            Self::Yuv420 { bind_group, .. }
+            | Self::Nv12 { bind_group, .. }
+            | Self::Rgba8 { bind_group, .. } => bind_group.clone(),
         }
     }
 
     #[inline]
     pub fn dimensions(&self) -> (u32, u32) {
         match self {
-            Self::Yuv420 { width, height, .. } | Self::Rgba8 { width, height, .. } => {
-                (*width, *height)
-            }
+            Self::Yuv420 { width, height, .. }
+            | Self::Nv12 { width, height, .. }
+            | Self::Rgba8 { width, height, .. } => (*width, *height),
         }
     }
 }
@@ -377,6 +391,64 @@ impl GpuTextureCache {
             write_r8_plane(queue, tex_y, width, height, y_plane);
             write_r8_plane(queue, tex_u, cw, ch, u_plane);
             write_r8_plane(queue, tex_v, cw, ch, v_plane);
+        }
+
+        if let Some(p) = movie_path {
+            self.movie_path_to_id.insert(normalize_key(p), movie_id);
+        }
+        Ok(())
+    }
+
+    /// Uploads a native 2-plane NV12 video frame (`R8Unorm` Y `W x H` + `Rg8Unorm` interleaved UV
+    /// `(W/2) x (H/2)`, row pitch `W`) for `movie_id`, updating textures in-place when size matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_movie_nv12(
+        &mut self,
+        movie_id: u64,
+        movie_path: Option<&str>,
+        width: u32,
+        height: u32,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        video_nv12_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Result<()> {
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(RenderError::InvalidDimensions(
+                "NV12 dimensions must be non-zero multiples of 2",
+            ));
+        }
+        let cw = width / 2;
+        let ch = height / 2;
+        if y_plane.len() < (width as usize) * (height as usize)
+            || uv_plane.len() < (width as usize) * (ch as usize)
+        {
+            return Err(RenderError::InvalidDimensions(
+                "NV12 plane slice shorter than width*height",
+            ));
+        }
+
+        let needs_create = match self.movie_textures.get(&movie_id) {
+            Some(MovieGpuTexture::Nv12 {
+                width: w,
+                height: h,
+                ..
+            }) => *w != width || *h != height,
+            _ => true,
+        };
+
+        if needs_create {
+            let tex = create_nv12_movie_texture(device, video_nv12_bgl, sampler, width, height);
+            self.movie_textures.insert(movie_id, tex);
+        }
+
+        if let Some(MovieGpuTexture::Nv12 { tex_y, tex_uv, .. }) =
+            self.movie_textures.get(&movie_id)
+        {
+            write_r8_plane(queue, tex_y, width, height, y_plane);
+            write_rg8_plane(queue, tex_uv, cw, ch, uv_plane);
         }
 
         if let Some(p) = movie_path {
@@ -754,6 +826,75 @@ fn create_yuv420_movie_texture(
     }
 }
 
+fn create_nv12_movie_texture(
+    device: &wgpu::Device,
+    video_nv12_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+) -> MovieGpuTexture {
+    let cw = (width / 2).max(1);
+    let ch = (height / 2).max(1);
+    let tex_y = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("m2_movie_nv12_y"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let tex_uv = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("m2_movie_nv12_uv"),
+        size: wgpu::Extent3d {
+            width: cw,
+            height: ch,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let vy = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+    let vuv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("m2_movie_nv12_bg"),
+        layout: video_nv12_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&vy),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&vuv),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+
+    MovieGpuTexture::Nv12 {
+        id: next_texture_id(),
+        tex_y,
+        tex_uv,
+        bind_group,
+        width,
+        height,
+    }
+}
+
 fn create_rgba8_movie_texture(
     device: &wgpu::Device,
     sprite_bgl: &wgpu::BindGroupLayout,
@@ -800,6 +941,31 @@ fn write_r8_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, w: u32, h: u32, 
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn write_rg8_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, w: u32, h: u32, data: &[u8]) {
+    let bytes_per_row = w * 2;
+    let needed = (bytes_per_row as usize) * (h as usize);
+    let slice = &data[..needed.min(data.len())];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        slice,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: Some(h),
         },
         wgpu::Extent3d {

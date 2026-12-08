@@ -69,6 +69,7 @@ pub enum SpritePipelineKind {
     Subtract,
     MaskWrite,
     VideoYuv,
+    VideoNv12,
 }
 
 impl SpritePipelineKind {
@@ -119,6 +120,7 @@ pub struct PipelineSet {
     pub globals_bgl: wgpu::BindGroupLayout,
     pub sprite_bgl: wgpu::BindGroupLayout,
     pub video_bgl: wgpu::BindGroupLayout,
+    pub video_nv12_bgl: wgpu::BindGroupLayout,
     pub globals_buffer: wgpu::Buffer,
     pub globals_bg: wgpu::BindGroup,
     pub sampler_linear: wgpu::Sampler,
@@ -143,9 +145,11 @@ pub struct PipelineSet {
     pub subtract_masked: wgpu::RenderPipeline,
     // Stencil-only write pipeline (no color writes)
     pub mask_write: wgpu::RenderPipeline,
-    // Hardware YUV420p video pipelines (unmasked + masked)
+    // Hardware YUV420p and NV12 video pipelines (unmasked + masked)
     pub video_yuv: wgpu::RenderPipeline,
     pub video_yuv_masked: wgpu::RenderPipeline,
+    pub video_nv12: wgpu::RenderPipeline,
+    pub video_nv12_masked: wgpu::RenderPipeline,
 }
 
 impl PipelineSet {
@@ -229,6 +233,38 @@ impl PipelineSet {
             ],
         });
 
+        let video_nv12_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("m2_video_nv12_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("m2_globals_ubo"),
             size: std::mem::size_of::<GlobalsUniform>() as u64,
@@ -275,6 +311,10 @@ impl PipelineSet {
             label: Some("m2_video_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("video.wgsl").into()),
         });
+        let video_nv12_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("m2_video_nv12_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("video_nv12.wgsl").into()),
+        });
 
         let sprite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("m2_sprite_pl"),
@@ -284,6 +324,11 @@ impl PipelineSet {
         let video_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("m2_video_pl"),
             bind_group_layouts: &[&globals_bgl, &video_bgl],
+            push_constant_ranges: &[],
+        });
+        let video_nv12_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("m2_video_nv12_pl"),
+            bind_group_layouts: &[&globals_bgl, &video_nv12_bgl],
             push_constant_ranges: &[],
         });
 
@@ -495,12 +540,35 @@ impl PipelineSet {
             wgpu::ColorWrites::ALL,
             StencilMode::TestMask,
         );
+        let video_nv12 = create_pipeline(
+            device,
+            "m2_video_nv12",
+            &video_nv12_pl,
+            &video_nv12_shader,
+            "fs_nv12",
+            target_format,
+            Some(blend_normal),
+            wgpu::ColorWrites::ALL,
+            StencilMode::Always,
+        );
+        let video_nv12_masked = create_pipeline(
+            device,
+            "m2_video_nv12_masked",
+            &video_nv12_pl,
+            &video_nv12_shader,
+            "fs_nv12",
+            target_format,
+            Some(blend_normal),
+            wgpu::ColorWrites::ALL,
+            StencilMode::TestMask,
+        );
 
         Self {
             target_format,
             globals_bgl,
             sprite_bgl,
             video_bgl,
+            video_nv12_bgl,
             globals_buffer,
             globals_bg,
             sampler_linear,
@@ -523,6 +591,8 @@ impl PipelineSet {
             mask_write,
             video_yuv,
             video_yuv_masked,
+            video_nv12,
+            video_nv12_masked,
         }
     }
 
@@ -552,6 +622,8 @@ impl PipelineSet {
             (SpritePipelineKind::Subtract, StencilMode::TestMask) => &self.subtract_masked,
             (SpritePipelineKind::VideoYuv, StencilMode::TestMask) => &self.video_yuv_masked,
             (SpritePipelineKind::VideoYuv, _) => &self.video_yuv,
+            (SpritePipelineKind::VideoNv12, StencilMode::TestMask) => &self.video_nv12_masked,
+            (SpritePipelineKind::VideoNv12, _) => &self.video_nv12,
         }
     }
 

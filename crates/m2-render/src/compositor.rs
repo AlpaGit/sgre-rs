@@ -320,6 +320,35 @@ impl Renderer {
         )
     }
 
+    /// Uploads a native 2-plane NV12 video frame (`R8Unorm` Y + `Rg8Unorm` interleaved UV decoded
+    /// in WGSL) for `movie_id`, avoiding CPU UV deinterleaving on Android MediaCodec hardware paths.
+    ///
+    /// # Errors
+    /// Returns [`RenderError::InvalidDimensions`] if dimensions are zero, odd, or planes are too short.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_movie_nv12(
+        &mut self,
+        movie_id: u64,
+        movie_path: Option<&str>,
+        width: u32,
+        height: u32,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+    ) -> Result<()> {
+        self.textures.upload_movie_nv12(
+            movie_id,
+            movie_path,
+            width,
+            height,
+            y_plane,
+            uv_plane,
+            &self.device,
+            &self.queue,
+            &self.pipelines.video_nv12_bgl,
+            &self.pipelines.sampler_linear,
+        )
+    }
+
     /// Uploads an RGBA8 video frame for `movie_id` (fallback path for decoders outputting RGBA8).
     ///
     /// # Errors
@@ -1078,7 +1107,7 @@ impl Renderer {
         let Some(tex) = self.textures.movie_texture(mv.id, &mv.path) else {
             return;
         };
-        let is_yuv = tex.is_yuv();
+        let pipeline = tex.pipeline_kind();
         let tex_id = tex.id();
         let bg = tex.bind_group();
         let (tw, th) = tex.dimensions();
@@ -1135,11 +1164,6 @@ impl Renderer {
                 flags,
             },
         ];
-        let pipeline = if is_yuv {
-            SpritePipelineKind::VideoYuv
-        } else {
-            SpritePipelineKind::Normal
-        };
         self.push_quad_batch(
             pipeline,
             StencilMode::Always,
@@ -1165,7 +1189,7 @@ impl Renderer {
         let Some(tex) = self.textures.movie_texture(mv.id, &mv.path) else {
             return;
         };
-        let is_yuv = tex.is_yuv();
+        let pipeline = tex.pipeline_kind();
         let tex_id = tex.id();
         let bg = tex.bind_group();
         let (tw, th) = tex.dimensions();
@@ -1233,11 +1257,6 @@ impl Renderer {
                 flags,
             },
         ];
-        let pipeline = if is_yuv {
-            SpritePipelineKind::VideoYuv
-        } else {
-            SpritePipelineKind::Normal
-        };
         self.push_quad_batch(
             pipeline,
             StencilMode::Always,

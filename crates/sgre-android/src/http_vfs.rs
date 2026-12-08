@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -39,10 +40,16 @@ const MAX_FULL_200_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_200_CONTENT_LEN_SLACK: u64 = 65_536;
 /// Retry backoff schedule (ms) for transient mobile network errors / 5xx responses.
 const RANGE_RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(100), Some(300), None];
-/// Header prefix cached in RAM for WebM streaming (256 KiB covers EBML + Tracks + Cues prefix).
+/// Header prefix cached in RAM for WebM streaming (256 KiB covers EBML + Tracks + early clusters).
 const STREAM_HEADER_CACHE_BYTES: usize = 256 * 1024;
-/// Sliding read-ahead window (512 KiB) for WebM `AMediaDataSource::readAt`.
-const STREAM_WINDOW_BYTES: usize = 512 * 1024;
+/// Tail suffix cached in RAM for WebM streaming (64 KiB covers Matroska `Cues` / `SeekHead` at EOF).
+const STREAM_TAIL_CACHE_BYTES: usize = 64 * 1024;
+/// Fixed circular read-ahead ring buffer capacity (4 MiB) kept ahead of `AMediaExtractor`.
+const STREAM_RING_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
+/// Chunk size (1 MiB) fetched per HTTP 206 Range request by the background read-ahead thread.
+const STREAM_READAHEAD_CHUNK_BYTES: usize = 1024 * 1024;
+/// Look-behind retention (64 KiB) behind consumer cursor inside the ring buffer for small re-reads.
+const STREAM_LOOKBEHIND_BYTES: u64 = 64 * 1024;
 /// Chunk size when reading HTTP response bodies so cancellation is prompt.
 const STREAM_READ_CHUNK_BYTES: usize = 32 * 1024;
 
@@ -475,29 +482,113 @@ pub fn spawn_apk_update_check(pack_url: &str, current_version_code: u32) {
 }
 
 // ============================================================================
-// Thread-safe windowed HTTP Range reader (backs Android AMediaDataSource)
+// Thread-safe async read-ahead HTTP Range reader (backs Android AMediaDataSource)
 // ============================================================================
 
-struct ReadWindow {
-    start: u64,
-    len: usize,
+struct RingState {
+    /// Fixed circular buffer allocated once (`STREAM_RING_CAPACITY_BYTES`).
     buf: Vec<u8>,
+    /// Absolute file offset of the oldest valid byte in `buf`.
+    base_offset: u64,
+    /// Number of valid contiguous bytes buffered starting at `base_offset` (`0..=buf.len()`).
+    len: usize,
+    /// Furthest file offset consumed by `read_at` in the current sequential run.
+    consumer_offset: u64,
+    /// Pending seek target when `read_at` jumps outside `[base_offset, base_offset + len)`.
+    seek_request: Option<u64>,
+    /// Monotonic generation incremented on every seek to discard stale in-flight fetches.
+    seek_gen: u64,
+    /// True once the background fetcher reached `total_size` for the current position.
+    eof: bool,
+    /// Fatal error encountered by the background fetcher after retries.
+    fatal_err: Option<String>,
+    /// True once `close()` or `Drop` has been requested.
+    closed: bool,
 }
 
-/// Thread-safe random-access HTTP(S) Range reader with a 256 KiB header cache and 512 KiB
-/// reusable sliding read-ahead window (used by Android `AMediaDataSource` for WebM streaming).
+impl RingState {
+    fn new(capacity: usize, initial_offset: u64) -> Self {
+        Self {
+            // Allocated once for the lifetime of the stream; reused as a circular ring buffer.
+            buf: vec![0u8; capacity],
+            base_offset: initial_offset,
+            len: 0,
+            consumer_offset: initial_offset,
+            seek_request: None,
+            seek_gen: 0,
+            eof: false,
+            fatal_err: None,
+            closed: false,
+        }
+    }
+
+    #[inline]
+    fn end_offset(&self) -> u64 {
+        self.base_offset.saturating_add(self.len as u64)
+    }
+
+    fn read_from_ring(&self, file_offset: u64, dst: &mut [u8]) -> usize {
+        let end = self.end_offset();
+        if file_offset < self.base_offset || file_offset >= end || dst.is_empty() {
+            return 0;
+        }
+        let avail = (end - file_offset) as usize;
+        let n = dst.len().min(avail);
+        let cap = self.buf.len();
+        let pos = (file_offset as usize) % cap;
+        let first = (cap - pos).min(n);
+        dst[..first].copy_from_slice(&self.buf[pos..pos + first]);
+        if first < n {
+            dst[first..n].copy_from_slice(&self.buf[..n - first]);
+        }
+        n
+    }
+
+    fn append_to_ring(&mut self, file_offset: u64, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        let cap = self.buf.len();
+        debug_assert!(src.len() <= cap - self.len);
+        let pos = (file_offset as usize) % cap;
+        let first = (cap - pos).min(src.len());
+        self.buf[pos..pos + first].copy_from_slice(&src[..first]);
+        if first < src.len() {
+            self.buf[..src.len() - first].copy_from_slice(&src[first..]);
+        }
+        self.len += src.len();
+    }
+
+    /// Reclaims bytes already consumed by `read_at` (retaining `STREAM_LOOKBEHIND_BYTES`) so the
+    /// read-ahead thread can keep filling up to 4 MiB ahead without memmove.
+    fn trim_consumed(&mut self) {
+        let keep_from = self.consumer_offset.saturating_sub(STREAM_LOOKBEHIND_BYTES);
+        if keep_from > self.base_offset {
+            let drop_bytes = (keep_from - self.base_offset).min(self.len as u64) as usize;
+            self.base_offset = self.base_offset.saturating_add(drop_bytes as u64);
+            self.len -= drop_bytes;
+        }
+    }
+}
+
+/// Thread-safe random-access HTTP(S) Range reader with:
+/// - Lock-free 256 KiB header cache (`[0..header.len())`) for WebM EBML/Tracks probing and loops,
+/// - Lock-free 64 KiB tail cache (`[tail_start..total_size)`) for Matroska `Cues` at EOF,
+/// - Dedicated async read-ahead thread keeping up to 4 MiB prefetched ahead of `AMediaExtractor`
+///   in 1 MiB HTTP Range chunks so decoding never stalls on network round trips.
 pub struct HttpRangeStream {
-    agent: ureq::Agent,
-    url: String,
     total_size: u64,
     header: Vec<u8>,
-    window: Mutex<ReadWindow>,
+    tail_start: u64,
+    tail: Vec<u8>,
+    ring: Arc<(Mutex<RingState>, Condvar)>,
     closed: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl HttpRangeStream {
-    /// Probes `url` with a single `Range: bytes=0-262143` request to determine total size and
-    /// cache the WebM header prefix in RAM.
+    /// Probes `url` with `Range: bytes=0-262143` (and caches the last 64 KiB for Matroska `Cues`),
+    /// then spawns the background 4 MiB read-ahead worker starting right after the cached header.
     ///
     /// # Errors
     /// Returns an error if the request fails, is cancelled, or the server does not support HTTP
@@ -563,17 +654,64 @@ impl HttpRangeStream {
             }
         };
 
+        // Cache the trailing 64 KiB (Matroska `Cues` / `SeekHead`) so WebM probing never blocks
+        // or interrupts the sequential read-ahead ring.
+        let header_len = header.len() as u64;
+        let (tail_start, tail) = if total_size > header_len && !cancel.load(Ordering::Acquire) {
+            let tail_len = (total_size - header_len).min(STREAM_TAIL_CACHE_BYTES as u64) as usize;
+            let start = total_size - tail_len as u64;
+            let mut tail_buf = Vec::with_capacity(tail_len);
+            match fetch_range_with_retry(
+                &agent,
+                &url,
+                start,
+                tail_len,
+                total_size,
+                &mut tail_buf,
+                Some(&cancel),
+            ) {
+                Ok(()) if tail_buf.len() == tail_len => (start, tail_buf),
+                Ok(_) | Err(_) => (total_size, Vec::new()),
+            }
+        } else {
+            (total_size, Vec::new())
+        };
+
+        let needs_worker = total_size > header_len && header_len < tail_start;
+        let ring_cap = if needs_worker {
+            STREAM_RING_CAPACITY_BYTES
+        } else {
+            0
+        };
+        let ring = Arc::new((
+            Mutex::new(RingState::new(ring_cap, header_len)),
+            Condvar::new(),
+        ));
+
+        let worker = if needs_worker {
+            let bg_ring = Arc::clone(&ring);
+            let bg_cancel = Arc::clone(&cancel);
+            let bg_url = url;
+            Some(
+                std::thread::Builder::new()
+                    .name("http-readahead".into())
+                    .spawn(move || {
+                        run_readahead_worker(agent, bg_url, total_size, bg_ring, bg_cancel);
+                    })
+                    .context("failed to spawn HTTP read-ahead thread")?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
-            agent,
-            url,
             total_size,
             header,
-            window: Mutex::new(ReadWindow {
-                start: 0,
-                len: 0,
-                buf: Vec::with_capacity(STREAM_WINDOW_BYTES),
-            }),
+            tail_start,
+            tail,
+            ring,
             closed: cancel,
+            worker,
         })
     }
 
@@ -584,6 +722,10 @@ impl HttpRangeStream {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.ring;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        cvar.notify_all();
     }
 
     #[inline]
@@ -606,6 +748,7 @@ impl HttpRangeStream {
         let target = dst.len().min((self.total_size - offset) as usize);
         let mut written = 0usize;
 
+        // Fast path 1 (lock-free): serve prefix from immutable 256 KiB header cache.
         let header_len = self.header.len() as u64;
         if offset < header_len {
             let start = offset as usize;
@@ -617,44 +760,182 @@ impl HttpRangeStream {
             }
         }
 
-        let mut win = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        // Fast path 2 (lock-free): serve suffix from immutable 64 KiB Matroska `Cues` tail cache.
+        let cur_after_hdr = offset + written as u64;
+        if !self.tail.is_empty() && cur_after_hdr >= self.tail_start {
+            let rel = (cur_after_hdr - self.tail_start) as usize;
+            if rel < self.tail.len() {
+                let n = (target - written).min(self.tail.len() - rel);
+                dst[written..written + n].copy_from_slice(&self.tail[rel..rel + n]);
+                written += n;
+                if written == target {
+                    return Ok(written);
+                }
+            }
+        }
+
+        // Fast path 3: consume from async 4 MiB circular read-ahead ring (waiting only on cache miss/seek).
+        let (lock, cvar) = &*self.ring;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         while written < target {
-            if self.is_closed() {
+            if state.closed || self.is_closed() {
                 bail!("stream closed");
             }
             let cur_off = offset + written as u64;
-            let rem = target - written;
 
-            let win_end = win.start.saturating_add(win.len as u64);
-            if cur_off >= win.start && cur_off < win_end {
-                let rel = (cur_off - win.start) as usize;
-                let n = rem.min(win.len - rel);
-                dst[written..written + n].copy_from_slice(&win.buf[rel..rel + n]);
-                written += n;
+            // Check tail cache again in case a read crossed into `[tail_start..total_size)`.
+            if !self.tail.is_empty() && cur_off >= self.tail_start {
+                let rel = (cur_off - self.tail_start) as usize;
+                let n = (target - written).min(self.tail.len().saturating_sub(rel));
+                if n > 0 {
+                    dst[written..written + n].copy_from_slice(&self.tail[rel..rel + n]);
+                    written += n;
+                    continue;
+                }
+            }
+
+            let copied = state.read_from_ring(cur_off, &mut dst[written..target]);
+            if copied > 0 {
+                written += copied;
+                let new_cursor = cur_off + copied as u64;
+                if new_cursor > state.consumer_offset {
+                    state.consumer_offset = new_cursor;
+                }
+                state.trim_consumed();
+                cvar.notify_all();
                 continue;
             }
 
-            let avail = (self.total_size - cur_off) as usize;
-            let fetch_len = STREAM_WINDOW_BYTES.min(avail);
-            fetch_range_with_retry(
-                &self.agent,
-                &self.url,
-                cur_off,
-                fetch_len,
-                self.total_size,
-                &mut win.buf,
-                Some(&self.closed),
-            )?;
-            win.start = cur_off;
-            win.len = win.buf.len();
-            if win.len == 0 {
-                break;
+            if let Some(err) = &state.fatal_err {
+                bail!("{err}");
             }
-            let n = rem.min(win.len);
-            dst[written..written + n].copy_from_slice(&win.buf[..n]);
-            written += n;
+
+            // If `cur_off` is outside the ring's active window (backward seek or forward jump past
+            // buffered bytes), redirect the background read-ahead thread immediately.
+            let ring_end = state.end_offset();
+            let waiting_on_next_chunk = cur_off == ring_end && !state.eof;
+            if !waiting_on_next_chunk {
+                if cur_off >= self.total_size {
+                    break;
+                }
+                state.base_offset = cur_off;
+                state.len = 0;
+                state.consumer_offset = cur_off;
+                state.seek_request = Some(cur_off);
+                state.seek_gen = state.seek_gen.wrapping_add(1);
+                state.eof = false;
+                state.fatal_err = None;
+                cvar.notify_all();
+            }
+
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         Ok(written)
+    }
+}
+
+impl Drop for HttpRangeStream {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_readahead_worker(
+    agent: ureq::Agent,
+    url: String,
+    total_size: u64,
+    ring: Arc<(Mutex<RingState>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+) {
+    // Reused 1 MiB download buffer (allocated once for the worker thread's lifetime).
+    let mut chunk_buf = Vec::with_capacity(STREAM_READAHEAD_CHUNK_BYTES);
+    let (lock, cvar) = &*ring;
+
+    loop {
+        let (fetch_off, fetch_len, my_gen) = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.closed || cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(target) = state.seek_request.take() {
+                    state.base_offset = target;
+                    state.len = 0;
+                    state.eof = false;
+                    state.fatal_err = None;
+                }
+                state.trim_consumed();
+
+                let next_off = state.end_offset();
+                if next_off >= total_size {
+                    state.eof = true;
+                    cvar.notify_all();
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+
+                let free_space = state.buf.len().saturating_sub(state.len);
+                // Keep fetching 1 MiB chunks whenever at least 1 MiB is free (or ring is empty).
+                if free_space < STREAM_READAHEAD_CHUNK_BYTES && state.len > 0 {
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+
+                let avail = (total_size - next_off) as usize;
+                let want = free_space.min(STREAM_READAHEAD_CHUNK_BYTES).min(avail);
+                if want == 0 {
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                break (next_off, want, state.seek_gen);
+            }
+        };
+
+        chunk_buf.clear();
+        let res = fetch_range_with_retry(
+            &agent,
+            &url,
+            fetch_off,
+            fetch_len,
+            total_size,
+            &mut chunk_buf,
+            Some(&cancel),
+        );
+
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || cancel.load(Ordering::Acquire) {
+            return;
+        }
+        // Discard stale fetch if a seek arrived while the HTTP request was in flight.
+        if state.seek_gen != my_gen {
+            continue;
+        }
+        match res {
+            Ok(()) if !chunk_buf.is_empty() => {
+                // Re-trim in case consumer advanced while fetching, then append if it fits.
+                state.trim_consumed();
+                let free = state.buf.len().saturating_sub(state.len);
+                let to_copy = chunk_buf.len().min(free);
+                if to_copy > 0 && state.end_offset() == fetch_off {
+                    state.append_to_ring(fetch_off, &chunk_buf[..to_copy]);
+                }
+                cvar.notify_all();
+            }
+            Ok(()) => {
+                state.eof = true;
+                cvar.notify_all();
+            }
+            Err(err) => {
+                tracing::warn!(%err, fetch_off, fetch_len, "HTTP read-ahead fetch failed");
+                state.fatal_err = Some(err.to_string());
+                cvar.notify_all();
+                // Wait for a seek or close before retrying.
+                drop(cvar.wait(state).unwrap_or_else(|e| e.into_inner()));
+            }
+        }
     }
 }
 
@@ -1321,9 +1602,10 @@ mod tests {
     }
 
     #[test]
-    fn http_range_stream_reads_header_and_window_across_boundaries() {
-        let total = STREAM_HEADER_CACHE_BYTES + 8192;
-        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    fn http_range_stream_async_readahead_tail_seeks_and_clean_shutdown() {
+        // 5.5 MiB synthetic WebM payload (> 4 MiB ring so circular wrap-around is exercised).
+        let total = 5 * 1024 * 1024 + 512 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31) % 251) as u8).collect();
         let mut files = HashMap::new();
         files.insert("/pack/movie/test.webm".into(), payload.clone());
         let srv = RangeTestServer::start(files);
@@ -1333,26 +1615,44 @@ mod tests {
             HttpRangeStream::open(format!("{}movie/test.webm", srv.base_url), cancel).unwrap();
         assert_eq!(stream.total_size(), total as u64);
 
-        // Read from cached header (no extra HTTP hit).
+        // 1. Header [0..256 KiB) and tail Cues [total-64 KiB..total) hit RAM immediately.
         let mut hdr_buf = vec![0u8; 64];
         assert_eq!(stream.read_at(100, &mut hdr_buf).unwrap(), 64);
         assert_eq!(hdr_buf, payload[100..164]);
-        assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
 
-        // Read past header into sliding window.
-        let mut win_buf = vec![0u8; 2048];
-        let off = (STREAM_HEADER_CACHE_BYTES + 123) as u64;
-        assert_eq!(stream.read_at(off, &mut win_buf).unwrap(), 2048);
+        let tail_off = (total - 1024) as u64;
+        let mut tail_buf = vec![0u8; 1024];
+        assert_eq!(stream.read_at(tail_off, &mut tail_buf).unwrap(), 1024);
+        assert_eq!(tail_buf, payload[total - 1024..total]);
+
+        // 2. Sequential read across > 4.5 MiB (wraps around the 4 MiB circular ring).
+        let mut seq_buf = vec![0u8; 256 * 1024];
+        let mut pos = STREAM_HEADER_CACHE_BYTES;
+        while pos + seq_buf.len() <= total - STREAM_TAIL_CACHE_BYTES {
+            let n = stream.read_at(pos as u64, &mut seq_buf).unwrap();
+            assert_eq!(n, seq_buf.len());
+            assert_eq!(seq_buf, payload[pos..pos + n], "mismatch at offset {pos}");
+            pos += n;
+        }
+
+        // 3. Backward seek well outside the current ring window.
+        let back_off = STREAM_HEADER_CACHE_BYTES + 123_456;
+        let mut seek_buf = vec![0u8; 4096];
         assert_eq!(
-            win_buf,
-            payload[STREAM_HEADER_CACHE_BYTES + 123..STREAM_HEADER_CACHE_BYTES + 123 + 2048]
+            stream.read_at(back_off as u64, &mut seek_buf).unwrap(),
+            4096
         );
-        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(seek_buf, payload[back_off..back_off + 4096]);
 
-        // Adjacent read hits the already-fetched sliding window (no new HTTP request).
-        let mut next_buf = vec![0u8; 512];
-        assert_eq!(stream.read_at(off + 2048, &mut next_buf).unwrap(), 512);
-        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+        // 4. Forward seek past the ring window.
+        let fwd_off = 4 * 1024 * 1024 + 77_777;
+        assert_eq!(stream.read_at(fwd_off as u64, &mut seek_buf).unwrap(), 4096);
+        assert_eq!(seek_buf, payload[fwd_off..fwd_off + 4096]);
+
+        // 5. Explicit close + drop must join the background read-ahead thread promptly.
+        stream.close();
+        assert!(stream.read_at(0, &mut hdr_buf).is_err());
+        drop(stream);
     }
 
     #[test]
