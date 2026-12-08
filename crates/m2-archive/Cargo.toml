@@ -7,4 +7,6 @@ rust-version.workspace = true
 description = "M2LIB mzs/mdf decryption, PSB v2/v3/v4 parser, archive mounts, and streaming WebM decryption"
 
 [dependencies]
+flate2.workspace = true
+ruzstd.workspace = true
 thiserror.workspace = true
