@@ -18,7 +18,7 @@
 //! `advance` + `evaluate` calls perform **zero heap allocations**.
 
 use core::f32::consts::PI;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::draw::{BlendMode, DrawList, MaskOp, Rect2D, Vertex2D};
 use crate::emote::{EmoteRuntime, TimelinePlayFlags};
@@ -245,6 +245,7 @@ struct SampledFrame {
     blend: BlendMode,
     raw_bm: u16,
     bezier_patch: Option<[[f32; 2]; 16]>,
+    mask_wipe: Option<[f32; 2]>,
 }
 
 /// Parent transform/style context passed down when recursing into a nested [`LayerType::Motion`].
@@ -332,11 +333,44 @@ impl Default for EvalDrawSlot {
                 blend: BlendMode::Normal,
                 raw_bm: 0x10,
                 bezier_patch: None,
+                mask_wipe: None,
             },
             stencil_parent: None,
             use_mask_child: None,
             ffd_count: 0,
             ffd_indices: [0; MAX_FFD_STACK],
+        }
+    }
+}
+
+/// Runtime override applied to a nested [`LayerType::Motion`] layer inside [`MotionPlayer`].
+///
+/// Mirrors `sgre_steam.exe` `MotionLayerGetter::getMotion()` (`0x140277d30`), where scripts mutate
+/// variables, clip selection, playback frame, or visibility directly on a nested child motion.
+///
+/// `Clone` because `m2-host` stores per-child overrides on `MotionNode` for `SceneSnapshot`.
+#[derive(Debug, Clone)]
+pub struct ChildMotionOverride {
+    /// Optional replacement `(chara_name, motion_name)` set via `setChara` / `play` on the child.
+    pub motion_override: Option<(String, String)>,
+    /// Optional explicit frame override when the script explicitly stepped or played the child.
+    pub frame_override: Option<f32>,
+    /// Child visibility (defaults to `true`).
+    pub visible: bool,
+    /// Child opacity multiplier in `[0.0, 1.0]` (defaults to `1.0`).
+    pub opacity: f32,
+    /// Scoped runtime variables local to this nested motion and its descendants.
+    pub variables: BTreeMap<String, f32>,
+}
+
+impl Default for ChildMotionOverride {
+    fn default() -> Self {
+        Self {
+            motion_override: None,
+            frame_override: None,
+            visible: true,
+            opacity: 1.0,
+            variables: BTreeMap::new(),
         }
     }
 }
@@ -360,6 +394,13 @@ pub struct MotionPlayer<'a> {
     root_offset: [f32; 2],
     // Shared variable table for standard (non-E-mote) motions.
     variables: HashMap<String, f32>,
+    // True once any `"layer::var"` scoped key has been inserted into `variables`.
+    has_scoped_variables: bool,
+    // Optional borrowed map of nested child motion overrides keyed by `LayerDef::label` (zero copy).
+    child_overrides: Option<&'a BTreeMap<String, ChildMotionOverride>>,
+    // Active nested `LayerType::Motion` label stack during `eval_motion_recursive` (zero alloc).
+    active_child_stack: [Option<&'a str>; MAX_NESTED_DEPTH],
+    active_child_depth: usize,
     // Phase-2 E-mote 3.03 live dynamics engine (`Some` iff `data.emote.is_some()`).
     emote_rt: Option<EmoteRuntime>,
     // Phase-2 Velvety physics & traveling wind engine (`Some` iff rig declares Velvety modules).
@@ -407,6 +448,10 @@ impl<'a> MotionPlayer<'a> {
             root_mirror: false,
             root_offset: [0.0, 0.0],
             variables: HashMap::new(),
+            has_scoped_variables: false,
+            child_overrides: None,
+            active_child_stack: [None; MAX_NESTED_DEPTH],
+            active_child_depth: 0,
             emote_rt,
             velvety_rt,
             overrides: Vec::new(),
@@ -914,8 +959,22 @@ impl<'a> MotionPlayer<'a> {
         }
     }
 
+    /// Attaches borrowed per-layer [`ChildMotionOverride`] state for nested [`LayerType::Motion`]
+    /// layers (zero copies, zero allocations).
+    #[inline]
+    pub fn set_child_overrides(&mut self, overrides: &'a BTreeMap<String, ChildMotionOverride>) {
+        self.child_overrides = if overrides.is_empty() {
+            None
+        } else {
+            Some(overrides)
+        };
+    }
+
     #[inline]
     fn set_variable_raw(&mut self, name: &str, value: f32) {
+        if name.contains("::") {
+            self.has_scoped_variables = true;
+        }
         if let Some(slot) = self.variables.get_mut(name) {
             *slot = value;
         } else {
@@ -1093,6 +1152,27 @@ impl<'a> MotionPlayer<'a> {
         if let Some(rt) = &self.emote_rt {
             rt.param_value(mdef.parameters.start as usize + param_rel)
         } else if let Some(param) = self.data.motion_parameters(motion_idx).get(param_rel) {
+            // Check active nested child motion overrides and `"layer::var"` scoped variables from
+            // innermost to outermost before falling back to root-level variables.
+            for idx in (0..self.active_child_depth).rev() {
+                if let Some(label) = self.active_child_stack[idx] {
+                    if let Some(ov) = self.child_overrides.and_then(|m| m.get(label))
+                        && let Some(&v) = ov.variables.get(param.id.as_str())
+                    {
+                        return v;
+                    }
+                    if self.has_scoped_variables {
+                        for (k, &v) in &self.variables {
+                            if let Some((prefix, suffix)) = k.split_once("::")
+                                && prefix == label
+                                && suffix == param.id.as_str()
+                            {
+                                return v;
+                            }
+                        }
+                    }
+                }
+            }
             self.variables.get(&param.id).copied().unwrap_or(0.0)
         } else {
             0.0
@@ -1756,6 +1836,7 @@ impl<'a> MotionPlayer<'a> {
                         );
                         self.eval_pool[eval_base + i].bounds = bounds;
                         if let Some(dl) = draw_list.as_deref_mut() {
+                            dl.set_last_mask_wipe(slot.sample.mask_wipe);
                             dl.push_mask_op(MaskOp::UseMask);
                         }
                         let parent_u16 = i as u16;
@@ -1958,7 +2039,7 @@ impl<'a> MotionPlayer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn emit_single_layer_draw(
         &mut self,
-        layers: &[LayerDef],
+        layers: &'a [LayerDef],
         eval_base: usize,
         i: usize,
         slot: EvalDrawSlot,
@@ -2006,19 +2087,52 @@ impl<'a> MotionPlayer<'a> {
         }
 
         if layer.layer_type == LayerType::Motion
-            && let Some(child_motion_idx) = slot.sample.nested_motion_idx
+            && let Some(authored_child_idx) = slot.sample.nested_motion_idx
         {
+            let child_ov = self
+                .child_overrides
+                .and_then(|m| m.get(layer.label.as_str()));
+            if let Some(ov) = child_ov
+                && (!ov.visible || ov.opacity <= 0.0)
+            {
+                return;
+            }
+            let child_motion_idx = child_ov
+                .and_then(|ov| ov.motion_override.as_ref())
+                .and_then(|(cname, mname)| {
+                    self.data
+                        .find_chara(cname)
+                        .and_then(|ci| self.data.find_motion(ci, mname))
+                })
+                .unwrap_or(authored_child_idx);
+
             let child_mdef = &self.data.motions[child_motion_idx as usize];
             // When the parent motion/layer is parameterized (e.g. `MSGWIN/name_on` -> `namewin`
             // -> `name_show`), `slot.layer_time` is a selector index rather than elapsed time;
             // propagate the ancestor's running `clock_time` so non-parameterized sub-animations
             // (`name/wipe_S_show`, `MSGWIN/wait`) animate instead of freezing at `t = 0`.
-            let raw_child_clock = if parent_is_param || layer.parameterize.is_some() {
+            let raw_child_clock = if let Some(explicit_frame) =
+                child_ov.and_then(|ov| ov.frame_override)
+            {
+                explicit_frame
+            } else if parent_is_param || layer.parameterize.is_some() {
                 clock_time + slot.sample.nested_time_offset
             } else {
                 (slot.layer_time - slot.sample.keyframe_start_time) + slot.sample.nested_time_offset
             };
             let wrapped_child_time = wrap_child_motion_time(child_mdef, raw_child_clock);
+
+            // Push this nested layer label BEFORE resolving `effective_motion_time` so a
+            // parameterized child motion (`bt_newgame::disable`, `bt_newgame::select`) reads its
+            // own scoped variables (`disable`, `select`).
+            let pushed = if self.active_child_depth < MAX_NESTED_DEPTH {
+                self.active_child_stack[self.active_child_depth] = Some(layer.label.as_str());
+                self.active_child_depth += 1;
+                true
+            } else {
+                false
+            };
+
             let child_time = self.effective_motion_time(child_motion_idx, wrapped_child_time);
             let child_clock = if child_mdef.parameterize.is_some() {
                 raw_child_clock.max(0.0)
@@ -2026,10 +2140,14 @@ impl<'a> MotionPlayer<'a> {
                 wrapped_child_time
             };
 
+            let child_opa = match child_ov {
+                Some(ov) => st.opacity * ov.opacity.clamp(0.0, 1.0),
+                None => st.opacity,
+            };
             let child_ctx = ParentContext {
                 mat: st.mat,
                 pos: st.pos,
-                opacity: st.opacity,
+                opacity: child_opa,
                 color_tint: st.color_tint,
                 color_mul: st.color_mul,
                 color_add: st.color_add,
@@ -2047,6 +2165,10 @@ impl<'a> MotionPlayer<'a> {
                 mode,
                 draw_list,
             );
+            if pushed {
+                self.active_child_depth -= 1;
+                self.active_child_stack[self.active_child_depth] = None;
+            }
         }
     }
 }
@@ -2332,6 +2454,9 @@ fn sample_layer_keyframes(
             blend: k0.blend,
             raw_bm: k0.raw_bm,
             bezier_patch: bp,
+            mask_wipe: k0
+                .stencil_wipe
+                .map(|w| compute_mask_wipe(w.reverse, w.rate, w.softness)),
         });
     }
 
@@ -2359,6 +2484,9 @@ fn sample_layer_keyframes(
             blend: k0.blend,
             raw_bm: k0.raw_bm,
             bezier_patch: bp,
+            mask_wipe: k0
+                .stencil_wipe
+                .map(|w| compute_mask_wipe(w.reverse, w.rate, w.softness)),
         });
     }
 
@@ -2452,6 +2580,21 @@ fn sample_layer_keyframes(
         None
     };
 
+    // Stencil wipe (`content.stc`, `sgre_steam.exe` `sub_14050cea0`).
+    let mask_wipe = k0.stencil_wipe.map(|w0| {
+        let (rate, softness) = match k1.stencil_wipe {
+            Some(w1) => {
+                let u_wipe = data.evaluate_easing(w0.curve, raw_t);
+                (
+                    lerp(w0.rate, w1.rate, u_wipe),
+                    lerp(w0.softness, w1.softness, u_wipe),
+                )
+            }
+            None => (w0.rate, w0.softness),
+        };
+        compute_mask_wipe(w0.reverse, rate, softness)
+    });
+
     Some(SampledFrame {
         icon_idx: k0.icon_idx,
         nested_motion_idx: k0.nested_motion.map(|r| r.motion_idx),
@@ -2470,7 +2613,26 @@ fn sample_layer_keyframes(
         blend: k0.blend,
         raw_bm: k0.raw_bm,
         bezier_patch,
+        mask_wipe,
     })
+}
+
+/// Computes the stencil wipe `[alpha_scale, alpha_offset]` remap matching `sgre_steam.exe`
+/// `sub_14050cea0` (`0x1405bef9c=1.0`, `0x1406024a0=1024.0`, `0x140653c84=1023.0`) and
+/// `sub_14050bf90`.
+///
+/// The mask fragment shader evaluates `clamp(tex.a * scale + offset, 0.0, 1.0)`:
+/// - `reverse == false`: `tex.a * slope + offset`
+/// - `reverse == true`: `(1.0 - tex.a) * slope + offset = tex.a * (-slope) + (slope + offset)`
+#[inline]
+fn compute_mask_wipe(reverse: bool, rate: f32, softness: f32) -> [f32; 2] {
+    let slope = 1024.0 / (softness * 1023.0 + 1.0);
+    let offset = 1.0 - (slope + 1.0) * rate;
+    if reverse {
+        [-slope, slope + offset]
+    } else {
+        [slope, offset]
+    }
 }
 
 /// Emits geometry for one sprite or pre-triangulated mesh icon directly into `draw_list` (when
@@ -3121,6 +3283,7 @@ mod tests {
             curves: KeyframeCurves::LINEAR,
             bezier_patch_idx: None,
             coord_path_idx: None,
+            stencil_wipe: None,
         };
         let kf_parent_1 = Keyframe {
             time: 10.0,
@@ -3155,6 +3318,7 @@ mod tests {
             curves: KeyframeCurves::LINEAR,
             bezier_patch_idx: None,
             coord_path_idx: None,
+            stencil_wipe: None,
         };
 
         let kf_marker = Keyframe {
@@ -4337,6 +4501,7 @@ mod tests {
             curves: KeyframeCurves::LINEAR,
             bezier_patch_idx: None,
             coord_path_idx: None,
+            stencil_wipe: None,
         };
         let kf_start = data.keyframes.len() as u32;
         // Layer 0 keyframes: [0]=t0 Step z=20, [1]=t10 Empty
@@ -4507,6 +4672,7 @@ mod tests {
             curves: KeyframeCurves::LINEAR,
             bezier_patch_idx: None,
             coord_path_idx: None,
+            stencil_wipe: None,
         };
 
         // Child animation `child_fade` (`last_time=30`): fades opacity 255 -> 0 across t=10..20.
@@ -4693,5 +4859,286 @@ mod tests {
         player.set_frame(45.0);
         player.evaluate(&mut dl);
         assert!(dl.is_empty());
+    }
+
+    #[test]
+    fn stencil_wipe_computes_slope_offset_and_reverse() {
+        let mut data = make_synthetic_motion();
+        let make_wipe_kf =
+            |time: f32,
+             kind: KeyframeKind,
+             icon_idx: Option<u32>,
+             wipe: Option<crate::model::StencilWipe>| Keyframe {
+                time,
+                kind,
+                mask: if wipe.is_some() { 1 << 29 } else { 0 },
+                icon_idx,
+                nested_motion: None,
+                nested_ctrl: crate::model::NestedMotionCtrl::default(),
+                origin: [0.0, 0.0],
+                coord: [0.0, 0.0, 0.0],
+                flip: [false, false],
+                angle_deg: 0.0,
+                zoom: [1.0, 1.0],
+                slant: [0.0, 0.0],
+                opacity: 255.0,
+                colors: [0x8080_80ff; 4],
+                uniform_color: true,
+                color_weight: 0x8080_80ff,
+                blend: BlendMode::Normal,
+                raw_bm: 0x10,
+                time_interval: 0,
+                curves: KeyframeCurves::LINEAR,
+                bezier_patch_idx: None,
+                coord_path_idx: None,
+                stencil_wipe: wipe,
+            };
+
+        let kf_start = data.keyframes.len() as u32;
+        // Reverse wipe (`01_warning::show`): wrt 1.0 -> 0.0 across t=0..15, wsf=0.1.
+        data.keyframes.push(make_wipe_kf(
+            0.0,
+            KeyframeKind::Interpolated,
+            Some(0),
+            Some(crate::model::StencilWipe {
+                reverse: true,
+                rate: 1.0,
+                softness: 0.1,
+                curve: u32::MAX,
+            }),
+        ));
+        data.keyframes.push(make_wipe_kf(
+            15.0,
+            KeyframeKind::Step,
+            Some(0),
+            Some(crate::model::StencilWipe {
+                reverse: true,
+                rate: 0.0,
+                softness: 0.1,
+                curve: u32::MAX,
+            }),
+        ));
+        // Child sprite masked by the wipe layer.
+        data.keyframes
+            .push(make_wipe_kf(0.0, KeyframeKind::Step, Some(0), None));
+
+        let layer_start = data.layers.len() as u32;
+        data.layers.push(LayerDef {
+            label: "mask".to_owned(),
+            uid: None,
+            layer_type: LayerType::StencilComposite,
+            stencil_type: StencilType::WriteMask,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 2,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(kf_start, 2),
+        });
+        data.layers.push(LayerDef {
+            label: "content".to_owned(),
+            uid: None,
+            layer_type: LayerType::Obj,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: 0,
+            subtree_end_rel: 2,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(kf_start + 2, 1),
+        });
+        let midx = data.motions.len() as u32;
+        data.motions.push(MotionDef {
+            name: "wipe_test".to_owned(),
+            last_time: 30.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(layer_start, 2),
+            parameters: RangeU32::EMPTY,
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+        data.charas[0].motions = RangeU32::new(0, midx + 1);
+
+        let mut player = MotionPlayer::new(&data);
+        player
+            .play_chara("ui", "wipe_test", PlayFlags::NONE)
+            .unwrap();
+        let mut dl = DrawList::new();
+
+        // At t = 0.0 (wrt = 1.0): every tex.a in [0, 1] evaluates <= 0.0 (fully hidden).
+        player.set_frame(0.0);
+        player.evaluate(&mut dl);
+        let [s0, o0] = dl.commands()[1].mask_wipe.expect("mask_wipe at t=0");
+        assert!((0.0f32 * s0 + o0).clamp(0.0, 1.0) <= 1e-4);
+        assert!((1.0f32 * s0 + o0).clamp(0.0, 1.0) <= 1e-4);
+
+        // At t = 15.0 (wrt = 0.0): every tex.a in [0, 1] evaluates == 1.0 (fully revealed, zero hole).
+        player.set_frame(15.0);
+        player.evaluate(&mut dl);
+        let [s1, o1] = dl.commands()[1].mask_wipe.expect("mask_wipe at t=15");
+        assert!((0.0f32 * s1 + o1).clamp(0.0, 1.0) >= 0.999);
+        assert!((1.0f32 * s1 + o1).clamp(0.0, 1.0) >= 0.999);
+    }
+
+    #[test]
+    fn child_motion_override_propagates_scoped_variables() {
+        let mut data = make_synthetic_motion();
+        let p_start = data.parameters.len() as u32;
+        data.parameters.push(ParameterDef {
+            id: "select".to_owned(),
+            range_begin: 0.0,
+            range_end: 2.0,
+            division: 2.0,
+            discretization: false,
+            enabled: true,
+        });
+
+        let kf_start = data.keyframes.len() as u32;
+        // Parameterized child clip shifts X from 0 (select=0) to 200 (select=2).
+        data.keyframes.push(Keyframe {
+            time: 0.0,
+            kind: KeyframeKind::Interpolated,
+            coord: [0.0, 0.0, 0.0],
+            icon_idx: Some(0),
+            ..data.keyframes[2]
+        });
+        data.keyframes.push(Keyframe {
+            time: 2.0,
+            kind: KeyframeKind::Step,
+            coord: [200.0, 0.0, 0.0],
+            icon_idx: Some(0),
+            ..data.keyframes[2]
+        });
+        let child_layer_start = data.layers.len() as u32;
+        data.layers.push(LayerDef {
+            label: "btn_sprite".to_owned(),
+            uid: None,
+            layer_type: LayerType::Obj,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 1,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: Some(0),
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(kf_start, 2),
+        });
+        let child_m_idx = data.motions.len() as u32;
+        data.motions.push(MotionDef {
+            name: "btn_select".to_owned(),
+            last_time: 2.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(child_layer_start, 1),
+            parameters: RangeU32::new(p_start, 1),
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+
+        // Root menu has two sibling button layers referencing the same `btn_select` clip.
+        let r_kf_start = data.keyframes.len() as u32;
+        data.keyframes.push(Keyframe {
+            time: 0.0,
+            kind: KeyframeKind::Step,
+            icon_idx: None,
+            nested_motion: Some(NestedMotionRef {
+                chara_idx: 0,
+                motion_idx: child_m_idx,
+            }),
+            coord: [0.0, 0.0, 0.0],
+            zoom: [1.0, 1.0],
+            ..data.keyframes[2]
+        });
+        data.keyframes.push(Keyframe {
+            time: 0.0,
+            kind: KeyframeKind::Step,
+            icon_idx: None,
+            nested_motion: Some(NestedMotionRef {
+                chara_idx: 0,
+                motion_idx: child_m_idx,
+            }),
+            coord: [0.0, 100.0, 0.0],
+            zoom: [1.0, 1.0],
+            ..data.keyframes[2]
+        });
+        let r_layer_start = data.layers.len() as u32;
+        for (idx, lbl) in ["btn_a", "btn_b"].iter().enumerate() {
+            data.layers.push(LayerDef {
+                label: (*lbl).to_owned(),
+                uid: None,
+                layer_type: LayerType::Motion,
+                stencil_type: StencilType::None,
+                shape: ShapeType::Point,
+                parent_rel: -1,
+                subtree_end_rel: (idx + 1) as u32,
+                inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+                transform_order: TransformOp::DEFAULT_ORDER,
+                rotate_transition: 0,
+                parameterize: None,
+                has_color_modifier: false,
+                mesh_transform: false,
+                mesh_sync_child_mask: 0,
+                mesh_division: 0,
+                mesh_combine: false,
+                keyframes: RangeU32::new(r_kf_start + idx as u32, 1),
+            });
+        }
+        let root_m_idx = data.motions.len() as u32;
+        data.motions.push(MotionDef {
+            name: "menu".to_owned(),
+            last_time: 10.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(r_layer_start, 2),
+            parameters: RangeU32::EMPTY,
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+        data.charas[0].motions = RangeU32::new(0, root_m_idx + 1);
+
+        let mut overrides = BTreeMap::new();
+        let mut ov_b = ChildMotionOverride::default();
+        ov_b.variables.insert("select".to_owned(), 2.0);
+        overrides.insert("btn_b".to_owned(), ov_b);
+
+        let mut player = MotionPlayer::new(&data);
+        player.play_chara("ui", "menu", PlayFlags::NONE).unwrap();
+        player.set_child_overrides(&overrides);
+        let mut dl = DrawList::new();
+        player.evaluate(&mut dl);
+        assert_eq!(dl.commands().len(), 2);
+
+        // `btn_b` (drawn first in reverse layer order) is shifted by +200 X; `btn_a` stays at 0.
+        let b_cx = 0.5 * (dl.vertices()[0].pos[0] + dl.vertices()[2].pos[0]);
+        let a_cx = 0.5 * (dl.vertices()[4].pos[0] + dl.vertices()[6].pos[0]);
+        assert!(
+            (b_cx - 200.0).abs() < 1.0,
+            "expected btn_b at x=200, got {b_cx}"
+        );
+        assert!(a_cx.abs() < 1.0, "expected btn_a at x=0, got {a_cx}");
     }
 }

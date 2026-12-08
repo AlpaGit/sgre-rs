@@ -92,6 +92,11 @@ struct NameIds {
     motion: Option<u32>,
     flags: Option<u32>,
     time_offset: Option<u32>,
+    stc: Option<u32>,
+    wrv: Option<u32>,
+    wrt: Option<u32>,
+    wsf: Option<u32>,
+    wcc: Option<u32>,
     // Icon & mesh
     left: Option<u32>,
     top: Option<u32>,
@@ -180,6 +185,11 @@ impl NameIds {
             motion: f("motion"),
             flags: f("flags"),
             time_offset: f("timeOffset"),
+            stc: f("stc"),
+            wrv: f("wrv"),
+            wrt: f("wrt"),
+            wsf: f("wsf"),
+            wcc: f("wcc"),
             left: f("left"),
             top: f("top"),
             right: f("right"),
@@ -809,6 +819,7 @@ fn parse_keyframe(
         curves: KeyframeCurves::LINEAR,
         bezier_patch_idx: None,
         coord_path_idx: None,
+        stencil_wipe: None,
     };
 
     if matches!(kind, KeyframeKind::Empty) {
@@ -1013,6 +1024,24 @@ fn parse_keyframe(
         let idx = ctx.bezier_patches.len() as u32;
         ctx.bezier_patches.push(grid);
         kf.bezier_patch_idx = Some(idx);
+    }
+
+    // Bit 29 (`0x2000_0000`): stencil composite wipe parameters `content.stc`
+    // (`sgre_steam.exe` `sub_1405140a0`).
+    if layer_type == LayerType::StencilComposite
+        && (mask & (1 << 29)) != 0
+        && let Some(stc_obj) = get_obj(cobj, ids.stc)?
+    {
+        let reverse = get_bool_or_int(stc_obj, ids.wrv)?.unwrap_or(false);
+        let rate = get_f32(stc_obj, ids.wrt)?.unwrap_or(0.0);
+        let softness = get_f32(stc_obj, ids.wsf)?.unwrap_or(0.0);
+        let curve = get_i64(stc_obj, ids.wcc)?.map_or(u32::MAX, |i| i as u32);
+        kf.stencil_wipe = Some(crate::model::StencilWipe {
+            reverse,
+            rate,
+            softness,
+            curve,
+        });
     }
 
     Ok(kf)

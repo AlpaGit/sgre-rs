@@ -286,6 +286,11 @@ impl AudioBridge {
     }
 
     fn resolve_archive_for_label(&mut self, host: &Host, label: &str) -> Option<String> {
+        // First search already-loaded sound banks (e.g. `syssearc` containing `cursor`, `ok`,
+        // `cancel`, `gamestart`, `error`, `page`) matching M2LIB's single-argument `playVoice`.
+        if let Some(arc) = self.controller.find_archive_for_label(label) {
+            return Some(arc.to_owned());
+        }
         let candidates = [
             format!("sound/{label}"),
             format!("voice/{label}"),

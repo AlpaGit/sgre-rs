@@ -196,6 +196,10 @@ pub struct DrawCommand {
     pub color_add: [f32; 4],
     /// Stencil/alpha mask operation for this draw call.
     pub mask_op: MaskOp,
+    /// Optional stencil wipe alpha remap `[scale, offset]` for `LayerType::StencilComposite`
+    /// (`sgre_steam.exe` `sub_14050cea0` / `sub_14050bf90`), evaluated as
+    /// `clamp(tex.a * scale + offset, 0.0, 1.0)`.
+    pub mask_wipe: Option<[f32; 2]>,
     /// Optional active scissor/clip rectangle from an ancestor `LayerType::Clip` layer.
     pub clip_rect: Option<Rect2D>,
     /// Evaluated world Z depth (`world_pos[2]`, `sgre_steam.exe` `sub_14050bf90` `field_28`).
@@ -318,6 +322,7 @@ impl DrawList {
             blend,
             color_add,
             mask_op,
+            mask_wipe: None,
             clip_rect,
             z: 0.0,
         });
@@ -355,6 +360,7 @@ impl DrawList {
             blend,
             color_add,
             mask_op,
+            mask_wipe: None,
             clip_rect,
             z: 0.0,
         });
@@ -373,6 +379,7 @@ impl DrawList {
             blend: BlendMode::Normal,
             color_add: [0.0; 4],
             mask_op,
+            mask_wipe: None,
             clip_rect: None,
             z: 0.0,
         });
@@ -393,6 +400,14 @@ impl DrawList {
     pub(crate) fn set_last_z(&mut self, z: f32) {
         if let Some(cmd) = self.commands.last_mut() {
             cmd.z = z;
+        }
+    }
+
+    /// Sets the stencil wipe `[scale, offset]` remap on the most recently pushed [`DrawCommand`].
+    #[inline]
+    pub(crate) fn set_last_mask_wipe(&mut self, mask_wipe: Option<[f32; 2]>) {
+        if let Some(cmd) = self.commands.last_mut() {
+            cmd.mask_wipe = mask_wipe;
         }
     }
 
@@ -519,6 +534,7 @@ impl DrawList {
             blend,
             color_add,
             mask_op,
+            mask_wipe: None,
             clip_rect,
             z: 0.0,
         });

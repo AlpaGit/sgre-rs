@@ -336,6 +336,12 @@ impl AudioMixer {
         self.archives.contains(name)
     }
 
+    /// Searches loaded archives for a track matching `label` and returns the owning archive name.
+    #[inline]
+    pub fn find_archive_for_label(&self, label: &str) -> Option<&str> {
+        self.archives.find_archive_for_label(label)
+    }
+
     /// Returns the number of archives currently resident in the LRU cache.
     #[inline]
     pub fn loaded_archive_count(&self) -> usize {
@@ -1821,5 +1827,19 @@ mod tests {
                 .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s))
         );
         assert!(buf[0] > 0.95 && buf[0] <= 1.0);
+    }
+
+    #[test]
+    fn find_archive_for_label_resolves_loaded_sound_bank() {
+        let mut mixer = AudioMixer::new(MixerConfig::default()).unwrap();
+        let pcm = const_pcm16(2, 4_000, 128);
+        let arc =
+            LoadedSoundArchive::from_pcm16_samples("syssearc", "cursor", 2, 48_000, &pcm, None)
+                .unwrap();
+        mixer.load_archive(arc);
+
+        assert_eq!(mixer.find_archive_for_label("cursor"), Some("syssearc"));
+        assert_eq!(mixer.find_archive_for_label("nonexistent"), None);
+        assert_eq!(mixer.find_archive_for_label(""), None);
     }
 }

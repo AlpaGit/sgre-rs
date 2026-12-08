@@ -1465,16 +1465,26 @@ impl Renderer {
             let dst_v_base = self.vertices.len() as u32;
             let dst_i_start = self.indices.len() as u32;
             let flags = [*swizzle as u32, premul];
-            let color_add = cmd.color_add;
+            let (wipe_scale, color_add) = match (pipeline, cmd.mask_wipe) {
+                (SpritePipelineKind::MaskWrite, Some([scale, offset])) => (
+                    Some(scale),
+                    [cmd.color_add[0], cmd.color_add[1], cmd.color_add[2], offset],
+                ),
+                _ => (None, cmd.color_add),
+            };
 
             self.vertices.reserve(cmd.vertex_count as usize);
             for v in &src_verts[v_start_src..v_end_src] {
                 let pos = world.transform_point(v.pos[0], v.pos[1]);
+                let alpha_mul = match wipe_scale {
+                    Some(scale) => scale,
+                    None => (v.color[3] * eff_opacity).clamp(0.0, 1.0),
+                };
                 let color_mul = [
                     v.color[0] * tint_rgb[0],
                     v.color[1] * tint_rgb[1],
                     v.color[2] * tint_rgb[2],
-                    (v.color[3] * eff_opacity).clamp(0.0, 1.0),
+                    alpha_mul,
                 ];
                 self.vertices.push(GpuVertex {
                     pos,

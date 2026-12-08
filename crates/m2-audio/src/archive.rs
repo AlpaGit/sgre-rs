@@ -406,6 +406,32 @@ impl ArchiveCache {
         self.entries.contains_key(name)
     }
 
+    /// Searches currently resident archives for a track matching `label` (used when Squirrel calls
+    /// `Sound.playVoice(label)` without an archive name, e.g. `"cursor"` / `"ok"` inside loaded
+    /// `"syssearc"`). Returns the most recently used matching archive name (ties broken
+    /// deterministically by archive name).
+    pub fn find_archive_for_label(&self, label: &str) -> Option<&str> {
+        if label.is_empty() {
+            return None;
+        }
+        let mut best: Option<(&str, u64)> = None;
+        for (name, entry) in &self.entries {
+            if entry.archive.find_track_index(label).is_some() {
+                let better = match best {
+                    None => true,
+                    Some((best_name, best_stamp)) => {
+                        entry.last_used > best_stamp
+                            || (entry.last_used == best_stamp && name.as_str() < best_name)
+                    }
+                };
+                if better {
+                    best = Some((name.as_str(), entry.last_used));
+                }
+            }
+        }
+        best.map(|(name, _)| name)
+    }
+
     /// Removes `name` from the cache. Returns `true` if it was present.
     pub fn remove(&mut self, name: &str) -> bool {
         if let Some(removed) = self.entries.remove(name) {

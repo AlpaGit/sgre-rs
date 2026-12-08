@@ -135,11 +135,12 @@ pub struct EvaluatedLayerState {
     pub bounds: Option<Rect2D>,
 }
 
-/// Builds a configured [`MotionPlayer`] borrowing `node.data` with all runtime state
-/// (`chara`, `motion`, `tick_count`, `x`/`y`, `zoom`, `flip`, `variables`, `layer_overrides`).
+/// Builds a configured [`MotionPlayer`] borrowing `node.data` and `node.child_overrides` with all
+/// runtime state (`chara`, `motion`, `tick_count`, `x`/`y`, `zoom`, `flip`, `variables`,
+/// `layer_overrides`, `child_overrides`).
 pub fn build_motion_player<'a>(
     data: &'a MotionData,
-    node: &MotionNode,
+    node: &'a MotionNode,
     parent_offset: [f32; 2],
 ) -> Option<MotionPlayer<'a>> {
     let mut player = MotionPlayer::new(data);
@@ -183,6 +184,9 @@ pub fn build_motion_player<'a>(
 
     for (k, &v) in &node.variables {
         player.set_variable(k, v);
+    }
+    if !node.child_overrides.is_empty() {
+        player.set_child_overrides(&node.child_overrides);
     }
     for (label, ov) in &node.layer_overrides {
         if let Some(mut setter) = player.layer_setter(label) {
@@ -399,23 +403,43 @@ pub fn motion_layer_contains_area(
         LayerType::Motion => {
             // Check explicit script child motion if attached via `getMotion()`, or the authored
             // nested motion referenced by this layer's keyframe at the current tick.
+            // Verified `sgre_steam.exe` `sub_1402750b0` -> `sub_140517df0` -> `sub_140519f20`:
+            // searches recursively through all descendant nested motions (`topmenu` -> `newgame`
+            // -> `bt_newgame::disable` -> `select` -> `bt_newgame::select` -> `area`).
             let layer_pos = player.get_marker_position(layer_name).unwrap_or([0.0, 0.0]);
             if let Some(cm) = child_motion {
-                if cm.data.is_some() && !cm.chara.is_empty() {
-                    return motion_layer_contains(cm, layer_pos, area_name, px, py, None);
+                if !cm.visible || cm.opacity <= 0.0 {
+                    return false;
+                }
+                if let Some(cm_data) = cm.data.as_deref()
+                    && !cm.chara.is_empty()
+                    && !cm.motion.is_empty()
+                    && let Some(ci) = cm_data.find_chara(&cm.chara)
+                    && let Some(cm_idx) = cm_data.find_motion(ci, &cm.motion)
+                {
+                    return nested_motion_contains_area(
+                        cm_data,
+                        cm_idx,
+                        layer_pos,
+                        &cm.variables,
+                        cm.tick_count,
+                        area_name,
+                        px,
+                        py,
+                        1,
+                    );
                 }
             }
-            if let Some((nested_idx, child_time)) = active_nested_motion(data, ld, player.frame()) {
+            let child_vars = node
+                .child_overrides
+                .get(layer_name)
+                .map(|ov| &ov.variables)
+                .unwrap_or(&node.variables);
+            if let Some((nested_idx, child_time)) =
+                active_nested_motion(data, m_idx, ld, player.frame(), &node.variables)
+            {
                 return nested_motion_contains_area(
-                    data,
-                    nested_idx,
-                    layer_pos,
-                    &node.variables,
-                    child_time,
-                    area_name,
-                    px,
-                    py,
-                    1,
+                    data, nested_idx, layer_pos, child_vars, child_time, area_name, px, py, 1,
                 );
             }
             false
@@ -439,19 +463,16 @@ pub fn motion_layer_contains_area(
                     let cpos = player
                         .get_marker_position(&child.label)
                         .unwrap_or([0.0, 0.0]);
+                    let child_vars = node
+                        .child_overrides
+                        .get(&child.label)
+                        .map(|ov| &ov.variables)
+                        .unwrap_or(&node.variables);
                     if let Some((nested_idx, child_time)) =
-                        active_nested_motion(data, child, player.frame())
+                        active_nested_motion(data, m_idx, child, player.frame(), &node.variables)
                     {
                         if nested_motion_contains_area(
-                            data,
-                            nested_idx,
-                            cpos,
-                            &node.variables,
-                            child_time,
-                            area_name,
-                            px,
-                            py,
-                            1,
+                            data, nested_idx, cpos, child_vars, child_time, area_name, px, py, 1,
                         ) {
                             return true;
                         }
@@ -553,8 +574,15 @@ pub fn evaluated_layer_rect(
     // For Motion layers, compute the union of nested motion bounds at this layer's evaluated position.
     if ld.layer_type == LayerType::Motion {
         let lpos = player.get_marker_position(layer_name).unwrap_or([0.0, 0.0]);
-        if let Some((nested_idx, child_time)) = active_nested_motion(data, ld, player.frame()) {
-            return nested_motion_union_bounds(data, nested_idx, lpos, &node.variables, child_time);
+        let child_vars = node
+            .child_overrides
+            .get(layer_name)
+            .map(|ov| &ov.variables)
+            .unwrap_or(&node.variables);
+        if let Some((nested_idx, child_time)) =
+            active_nested_motion(data, m_idx, ld, player.frame(), &node.variables)
+        {
+            return nested_motion_union_bounds(data, nested_idx, lpos, child_vars, child_time, 1);
         }
     }
     None
@@ -637,8 +665,10 @@ fn layer_index_contains(
                 }
             }
             let frame = player.frame();
-            if let Some((nested_idx, child_time)) = active_nested_motion(data, ld, frame) {
-                let empty_vars = BTreeMap::new();
+            let empty_vars = BTreeMap::new();
+            if let Some((nested_idx, child_time)) =
+                active_nested_motion(data, m_idx, ld, frame, &empty_vars)
+            {
                 return nested_motion_contains_any(
                     data,
                     nested_idx,
@@ -696,6 +726,7 @@ fn nested_motion_contains_area(
         sub.set_variable(k, v);
     }
 
+    let motion_time = effective_nested_motion_time(data, motion_idx, sub.frame(), variables);
     let layers = data.motion_layers(motion_idx);
     if let Some(first) = layers.first() {
         let _ = sub.get_marker_position(&first.label);
@@ -714,7 +745,9 @@ fn nested_motion_contains_area(
         }
         if ld.layer_type == LayerType::Motion {
             let cpos = sub.get_marker_position(&ld.label).unwrap_or(world_offset);
-            if let Some((grand_idx, grand_time)) = active_nested_motion(data, ld, sub.frame()) {
+            if let Some((grand_idx, grand_time)) =
+                active_nested_motion(data, motion_idx, ld, motion_time, variables)
+            {
                 if nested_motion_contains_area(
                     data,
                     grand_idx,
@@ -790,7 +823,11 @@ fn nested_motion_union_bounds(
     world_offset: [f32; 2],
     variables: &BTreeMap<String, f32>,
     tick_count: f32,
+    depth: usize,
 ) -> Option<Rect2D> {
+    if depth > 8 {
+        return None;
+    }
     let (chara_name, motion_name) = find_chara_motion_names(data, motion_idx)?;
     let mut sub = MotionPlayer::new(data);
     sub.play_chara(chara_name, motion_name, PlayFlags::FORCE)
@@ -809,28 +846,75 @@ fn nested_motion_union_bounds(
     for (k, &v) in variables {
         sub.set_variable(k, v);
     }
+    let motion_time = effective_nested_motion_time(data, motion_idx, sub.frame(), variables);
     let mut union: Option<Rect2D> = None;
+    let mut merge = |b: Rect2D| {
+        union = Some(match union {
+            Some(u) => Rect2D::new(
+                u.left.min(b.left),
+                u.top.min(b.top),
+                u.right.max(b.right),
+                u.bottom.max(b.bottom),
+            ),
+            None => b,
+        });
+    };
     for ld in data.motion_layers(motion_idx) {
         if let Some(b) = sub.get_layer_bounds(&ld.label) {
-            union = Some(match union {
-                Some(u) => Rect2D::new(
-                    u.left.min(b.left),
-                    u.top.min(b.top),
-                    u.right.max(b.right),
-                    u.bottom.max(b.bottom),
-                ),
-                None => b,
-            });
+            merge(b);
+        }
+        if ld.layer_type == LayerType::Motion {
+            let cpos = sub.get_marker_position(&ld.label).unwrap_or(world_offset);
+            if let Some((grand_idx, grand_time)) =
+                active_nested_motion(data, motion_idx, ld, motion_time, variables)
+            {
+                if let Some(gb) = nested_motion_union_bounds(
+                    data,
+                    grand_idx,
+                    cpos,
+                    variables,
+                    grand_time,
+                    depth + 1,
+                ) {
+                    merge(gb);
+                }
+            }
         }
     }
     union
 }
 
+fn effective_nested_motion_time(
+    data: &MotionData,
+    motion_idx: u32,
+    fallback_time: f32,
+    variables: &BTreeMap<String, f32>,
+) -> f32 {
+    if let Some(mdef) = data.motions.get(motion_idx as usize)
+        && let Some(p_idx) = mdef.parameterize
+        && let Some(param) = data.motion_parameters(motion_idx).get(p_idx as usize)
+    {
+        let v = variables.get(param.id.as_str()).copied().unwrap_or(0.0);
+        return param.evaluate(v);
+    }
+    fallback_time
+}
+
 fn active_nested_motion(
     data: &MotionData,
+    motion_idx: u32,
     ld: &m2_motion::LayerDef,
-    frame: f32,
+    fallback_frame: f32,
+    variables: &BTreeMap<String, f32>,
 ) -> Option<(u32, f32)> {
+    let frame = if let Some(p_idx) = ld.parameterize
+        && let Some(param) = data.motion_parameters(motion_idx).get(p_idx as usize)
+    {
+        let v = variables.get(param.id.as_str()).copied().unwrap_or(0.0);
+        param.evaluate(v)
+    } else {
+        fallback_frame
+    };
     let kfs = data.layer_keyframes(ld);
     if kfs.is_empty() {
         return None;

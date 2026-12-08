@@ -292,7 +292,12 @@ fn evaluate_ui_motions_and_emote_rigs_with_benchmarks() {
 
         let mut max_cmds = 0usize;
         let mut max_tris = 0usize;
-        let sample_frames = 30;
+        // Warm up across at least one full clip cycle (min 30 frames) so peak vertex capacity is
+        // established before verifying zero reallocations in steady state.
+        let sample_frames = player
+            .current_motion()
+            .map_or(30, |m| (m.last_time.ceil() as usize).saturating_add(1))
+            .clamp(30, 180);
         for _ in 0..sample_frames {
             player.evaluate(&mut draw_list);
             assert_valid_draw_list(file_name, &draw_list, data.atlases.len());

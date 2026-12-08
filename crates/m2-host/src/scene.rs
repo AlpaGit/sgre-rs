@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use m2_motion::{DrawList, MotionData};
+use m2_motion::{ChildMotionOverride, DrawList, MotionData};
 
 use crate::font_metrics::{FontRegistry, TextAlign, TextRun};
 use crate::motion_runtime::{
@@ -294,12 +294,20 @@ pub struct MotionNode {
     pub layer_names: Vec<String>,
     /// Per-layer overrides applied by Squirrel `MotionLayerSetter` handles.
     pub layer_overrides: BTreeMap<String, MotionLayerOverride>,
+    /// Live state of nested child proxy motions obtained via `MotionLayerGetter::getMotion()`,
+    /// keyed by the parent layer label (`"newgame"`, `"continue"`, etc.) so `m2-motion` evaluates
+    /// live child variables, clip overrides, and visibility with zero allocations.
+    pub child_overrides: BTreeMap<String, ChildMotionOverride>,
     /// When this node is a nested child proxy returned by `MotionLayerGetter::getMotion()`,
     /// holds the owning parent [`MotionNode::id`] so renderers avoid drawing it a second time at
     /// root `(0, 0)`.
     pub parent_motion_id: Option<u64>,
     /// Layer name inside `parent_motion_id` when this node is a nested child proxy.
     pub parent_layer_name: Option<String>,
+    /// True once script explicitly called `setChara` / `play` / `setMotion` on this child proxy.
+    pub child_clip_overridden: bool,
+    /// True once script explicitly called `play` / `setTickCount` / `progress` on this child proxy.
+    pub child_time_overridden: bool,
     /// Monotonic revision bumped whenever transform/time/variables/overrides mutate.
     pub eval_rev: u64,
 }
@@ -928,6 +936,84 @@ impl SceneGraph {
         }
     }
 
+    /// Synchronizes a nested child proxy `MotionNode` (`parent_motion_id.is_some()`) into its
+    /// parent's [`MotionNode::child_overrides`] entry so `m2-motion` and `m2-render` immediately
+    /// reflect live child variables, clip overrides, visibility, and playback frame.
+    pub fn sync_child_motion_to_parent(&mut self, child_id: u64) {
+        let Some(child) = self.motions.get(&child_id) else {
+            return;
+        };
+        let (Some(parent_id), Some(layer_name)) =
+            (child.parent_motion_id, child.parent_layer_name.as_deref())
+        else {
+            return;
+        };
+        if parent_id == child_id {
+            return;
+        }
+        let visible = child.visible;
+        let opacity = if child.opacity > 1.0 {
+            (child.opacity / 255.0).clamp(0.0, 1.0)
+        } else {
+            child.opacity.clamp(0.0, 1.0)
+        };
+        let motion_override =
+            if child.child_clip_overridden && !child.chara.is_empty() && !child.motion.is_empty() {
+                // Cloned only when script explicitly switched the nested child's clip.
+                Some((child.chara.clone(), child.motion.clone()))
+            } else {
+                None
+            };
+        let frame_override = child.child_time_overridden.then_some(child.tick_count);
+        // Snapshot child proxy layer name and variables so we can mutably borrow the parent node.
+        let layer_key = layer_name.to_owned();
+        let child_vars: Vec<(String, f32)> = child
+            .variables
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+
+        if let Some(parent) = self.motions.get_mut(&parent_id) {
+            let entry = parent.child_overrides.entry(layer_key).or_default();
+            entry.visible = visible;
+            entry.opacity = opacity;
+            entry.motion_override = motion_override;
+            entry.frame_override = frame_override;
+            for (k, v) in child_vars {
+                if let Some(slot) = entry.variables.get_mut(&k) {
+                    *slot = v;
+                } else {
+                    entry.variables.insert(k, v);
+                }
+            }
+            parent.eval_rev = parent.eval_rev.wrapping_add(1);
+        }
+    }
+
+    /// Synchronizes all active child proxy motions into their parent [`MotionNode::child_overrides`]
+    /// using a stack-allocated ID list for common menu sizes (zero heap allocation up to 32 children).
+    fn sync_all_child_motions(&mut self) {
+        let mut stack_ids = [0u64; 32];
+        let mut count = 0usize;
+        let mut overflow: Vec<u64> = Vec::new();
+        for m in self.motions.values() {
+            if m.parent_motion_id.is_some() {
+                if count < stack_ids.len() {
+                    stack_ids[count] = m.id;
+                    count += 1;
+                } else {
+                    overflow.push(m.id);
+                }
+            }
+        }
+        for &cid in &stack_ids[..count] {
+            self.sync_child_motion_to_parent(cid);
+        }
+        for cid in overflow {
+            self.sync_child_motion_to_parent(cid);
+        }
+    }
+
     /// Advances all active tweens, playing motions, E-motes, movies (unless external clock is
     /// enabled), and text animations by one 60 Hz frame (`dt_ticks`, `dt_ms`).
     pub fn advance_frame(&mut self, dt_ticks: f32, dt_ms: f64) {
@@ -963,6 +1049,9 @@ impl SceneGraph {
                 }
             }
         }
+
+        // Propagate tweened variables and playing child proxy frames into their parent motions.
+        self.sync_all_child_motions();
 
         // 3. Advance active E-mote rigs.
         for emote in self.emotes.values_mut() {

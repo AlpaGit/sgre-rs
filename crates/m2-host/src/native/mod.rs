@@ -338,7 +338,9 @@ fn register_platform_globals(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>, vfs: R
     vm.register_fn("altEnterPressed", |_, _| Ok(Value::Bool(false)));
     vm.register_fn("showMemoryInfo", |_, _| Ok(Value::Null));
     vm.register_fn("debughook", |_, _| Ok(Value::Null));
-    vm.register_fn("isCircleButtonOK", |_, _| Ok(Value::Bool(false)));
+    // Verified `sgre_steam.exe` `0x14004bc50`: returns `g_140966000` (initialized to `1` in `.data`
+    // with no writers), so `KEY_OK = KEY.A` (`Enter`/`Space`/`Z`) and `KEY_CANCEL = KEY.B` (`Esc`/`Back`/`X`).
+    vm.register_fn("isCircleButtonOK", |_, _| Ok(Value::Bool(true)));
     vm.register_fn("cuthan", |vm, args| {
         let s = args.get(vm, 0).and_then(Value::as_str).unwrap_or("");
         Ok(Value::string(s))

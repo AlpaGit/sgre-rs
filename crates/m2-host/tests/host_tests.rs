@@ -1472,10 +1472,11 @@ mod sgre_real {
             "expected at least one topmenu layer with real m2-motion bounds and hit-test"
         );
 
-        // Phase 2: Move mouse onto the hit-tested button, then launch New Game and step into prologue.
+        // Phase 2: Move mouse onto the hit-tested button (converting centered motion coords to
+        // virtual 1920x1080 screen pixels), then launch New Game and step into prologue.
         let (_, brect) = tested_button.unwrap();
-        let bx = 0.5 * (brect[0] + brect[2]);
-        let by = 0.5 * (brect[1] + brect[3]);
+        let bx = 0.5 * (brect[0] + brect[2]) + 960.0;
+        let by = 0.5 * (brect[1] + brect[3]) + 540.0;
         for _ in 0..5 {
             host.step(FrameInput {
                 mouse_x: bx,
@@ -1579,5 +1580,211 @@ mod sgre_real {
                 "loaded EmoteNode should have parsed MotionData"
             );
         }
+    }
+
+    #[test]
+    fn title_menu_navigation_and_caution_wipe() {
+        let Some(root) = sgre_root_dir() else {
+            return;
+        };
+        let seed = resolve_sgre_seed(&root);
+        let data_dir = root.join("wind3d11data");
+        let mut cfg = HostConfig::new(seed);
+        cfg.steam_os = true;
+        cfg.language = String::from("en");
+        cfg.headless_movie_duration_ms = 60_000.0;
+
+        let mut host = Host::new(
+            cfg,
+            Box::new(FsArchiveProvider::new(&data_dir)),
+            Box::new(MemorySaveStore::new()),
+        );
+        host.boot().expect("boot");
+
+        let mut checked_caution_wipe = false;
+        let mut reached_topmenu = false;
+
+        for f in 0..1200u32 {
+            let has_topmenu = host
+                .scene()
+                .borrow()
+                .motions
+                .values()
+                .any(|m| m.chara == "topmenu");
+            let mut fi = FrameInput::default();
+            if !has_topmenu && f >= 220 && f % 60 == 0 {
+                fi.keys = m2_host::key::A;
+            }
+            host.step(fi).expect("step");
+            let _ = host.drain_sound_commands();
+
+            if !checked_caution_wipe && f >= 180 {
+                let sc = host.scene().borrow();
+                if let Some(warn) = sc
+                    .motions
+                    .values()
+                    .find(|m| m.chara == "01_warning" && m.motion == "show" && m.tick_count >= 16.0)
+                {
+                    let mut dl = m2_motion::DrawList::new();
+                    assert!(sc.evaluate_motion_draw_list(warn.id, &mut dl));
+                    let wipe_cmd = dl
+                        .commands()
+                        .iter()
+                        .find_map(|c| c.mask_wipe)
+                        .expect("01_warning::show must emit stencil mask_wipe");
+                    // Once wrt == 0.0 (t >= 15), every alpha in [0, 1] must clamp to 1.0 (no black hole).
+                    assert!(
+                        (0.0f32 * wipe_cmd[0] + wipe_cmd[1]).clamp(0.0, 1.0) >= 0.999,
+                        "caution wipe left low-alpha pixels hidden: {wipe_cmd:?}"
+                    );
+                    assert!(
+                        (1.0f32 * wipe_cmd[0] + wipe_cmd[1]).clamp(0.0, 1.0) >= 0.999,
+                        "caution wipe left high-alpha pixels hidden: {wipe_cmd:?}"
+                    );
+                    checked_caution_wipe = true;
+                }
+            }
+
+            if host
+                .snapshot()
+                .motions
+                .iter()
+                .any(|m| m.chara == "topmenu" && m.motion == "show_org" && !m.playing)
+            {
+                reached_topmenu = true;
+                break;
+            }
+        }
+
+        assert!(checked_caution_wipe, "never observed 01_warning::show wipe");
+        assert!(reached_topmenu, "never reached title topmenu");
+
+        // 1. Verify `isCircleButtonOK()` ground truth -> `KEY_OK = KEY.A (1)`, `KEY_CANCEL = KEY.B (2)`.
+        assert_eq!(
+            host.vm_global("KEY_OK").and_then(|v| v.to_numeric_i32()),
+            Some(1)
+        );
+        assert_eq!(
+            host.vm_global("KEY_CANCEL")
+                .and_then(|v| v.to_numeric_i32()),
+            Some(2)
+        );
+
+        // Step a few idle frames so title menu focus settles on `newgame`.
+        for _ in 0..10 {
+            host.step(FrameInput::default()).expect("idle");
+        }
+        let _ = host.drain_sound_commands();
+
+        // 2. Verify live child motion overrides propagate into `topmenu` and `containsArea("area")`
+        //    hits nested button areas (`topmenu -> newgame -> bt_newgame::disable -> select -> area`).
+        let (newgame_rect, config_rect) = {
+            let sc = host.scene().borrow();
+            let topmenu = sc
+                .motions
+                .values()
+                .find(|m| m.chara == "topmenu" && m.parent_motion_id.is_none())
+                .expect("topmenu motion");
+            assert!(
+                !topmenu.child_overrides.is_empty(),
+                "topmenu must sync child proxy overrides for visual button highlight"
+            );
+            let poff = sc.layer_world_offset(topmenu.layer_id.or(topmenu.owner_id));
+            let ng_rect = m2_host::motion_runtime::evaluated_layer_rect(topmenu, poff, "newgame")
+                .expect("newgame evaluated rect");
+            let ng_cx = 0.5 * (ng_rect.left + ng_rect.right);
+            let ng_cy = 0.5 * (ng_rect.top + ng_rect.bottom);
+            let ng_child = sc.motions.values().find(|m| {
+                m.parent_motion_id == Some(topmenu.id)
+                    && m.parent_layer_name.as_deref() == Some("newgame")
+            });
+            assert!(
+                m2_host::motion_runtime::motion_layer_contains_area(
+                    topmenu, poff, "newgame", "area", ng_cx, ng_cy, ng_child
+                ),
+                "containsArea('area') must hit center of newgame button ({ng_cx}, {ng_cy})"
+            );
+            assert!(
+                !m2_host::motion_runtime::motion_layer_contains_area(
+                    topmenu, poff, "newgame", "area", -5000.0, -5000.0, ng_child
+                ),
+                "containsArea('area') must miss outside point"
+            );
+            let cfg_rect = m2_host::motion_runtime::evaluated_layer_rect(topmenu, poff, "config")
+                .expect("config evaluated rect");
+            (ng_rect, cfg_rect)
+        };
+
+        // 3. Verify keyboard navigation (`RIGHT`) moves focus from `newgame` -> `continue` and
+        //    updates `topmenu.child_overrides` so `m2-motion` renders the highlight live.
+        let sel_of = |host: &Host, btn: &str| -> f32 {
+            host.scene()
+                .borrow()
+                .motions
+                .values()
+                .find(|m| m.chara == "topmenu" && m.parent_motion_id.is_none())
+                .and_then(|m| m.child_overrides.get(btn))
+                .and_then(|ov| ov.variables.get("select").copied())
+                .unwrap_or(0.0)
+        };
+        assert!(
+            (sel_of(&host, "newgame") - 2.0).abs() < 0.01,
+            "initial title menu focus must highlight newgame (select=2), got {}",
+            sel_of(&host, "newgame")
+        );
+
+        host.step(FrameInput {
+            keys: m2_host::key::RIGHT,
+            ..FrameInput::default()
+        })
+        .expect("press right");
+        for _ in 0..6 {
+            host.step(FrameInput::default()).expect("after right");
+        }
+        assert!(
+            (sel_of(&host, "continue") - 2.0).abs() < 0.01,
+            "pressing RIGHT must move focus highlight to continue (select=2), got {}",
+            sel_of(&host, "continue")
+        );
+
+        // 4. Verify mouse hover (in virtual 1920x1080 pixels) over `config` moves focus to `config`
+        //    and reflects in `topmenu.child_overrides["config"].variables["select"]`.
+        let cfg_vx = 0.5 * (config_rect.left + config_rect.right) + 960.0;
+        let cfg_vy = 0.5 * (config_rect.top + config_rect.bottom) + 540.0;
+        let ng_vx = 0.5 * (newgame_rect.left + newgame_rect.right) + 960.0;
+        let ng_vy = 0.5 * (newgame_rect.top + newgame_rect.bottom) + 540.0;
+        // Move mouse first to `newgame`, then to `config` so mouse movement delta triggers focus change.
+        for _ in 0..4 {
+            host.step(FrameInput {
+                mouse_x: ng_vx,
+                mouse_y: ng_vy,
+                ..FrameInput::default()
+            })
+            .expect("hover newgame");
+        }
+        for _ in 0..6 {
+            host.step(FrameInput {
+                mouse_x: cfg_vx,
+                mouse_y: cfg_vy,
+                ..FrameInput::default()
+            })
+            .expect("hover config");
+        }
+        let sc = host.scene().borrow();
+        let topmenu = sc
+            .motions
+            .values()
+            .find(|m| m.chara == "topmenu" && m.parent_motion_id.is_none())
+            .expect("topmenu");
+        let cfg_sel = topmenu
+            .child_overrides
+            .get("config")
+            .and_then(|ov| ov.variables.get("select").copied())
+            .unwrap_or(0.0);
+        assert!(
+            cfg_sel > 0.5,
+            "hovering config button must highlight it (select={cfg_sel}, overrides={:?})",
+            topmenu.child_overrides
+        );
     }
 }

@@ -673,9 +673,10 @@ async function handleMovieDirective(dir) {
     const entry = state.activeMovies.get(dir.id);
     if (!entry) return;
     entry.baseVolume = typeof dir.volume === "number" ? dir.volume : 1.0;
+    entry.userPaused = Boolean(dir.paused);
     entry.video.loop = Boolean(dir.loop);
     entry.video.volume = state.muted ? 0 : Math.max(0, Math.min(1, entry.baseVolume * state.volume));
-    entry.video.muted = state.muted;
+    entry.video.muted = state.muted || entry.autoplayMuted;
     if (dir.paused && !entry.video.paused) {
       entry.video.pause();
     } else if (!dir.paused && entry.video.paused && !entry.video.ended) {
@@ -707,6 +708,8 @@ async function handleMovieDirective(dir) {
       finishedSent: false,
       baseVolume,
       aborted: false,
+      autoplayMuted: false,
+      userPaused: false,
     };
     state.activeMovies.set(dir.id, entry);
 
@@ -794,7 +797,19 @@ async function handleMovieDirective(dir) {
 
       if (entry.aborted) return;
       video.src = srcUrl;
-      await video.play();
+      try {
+        await video.play();
+      } catch (playErr) {
+        if (!entry.aborted && !video.muted && playErr && playErr.name === "NotAllowedError") {
+          // Browser autoplay policy blocked unmuted playback outside the gesture window:
+          // start muted instead of aborting the video, and unmute on the next user gesture.
+          video.muted = true;
+          entry.autoplayMuted = true;
+          await video.play();
+        } else {
+          throw playErr;
+        }
+      }
     } catch (err) {
       console.warn(`[sgre-web] movie playback fallback finish for '${dir.path}':`, err);
       if (!entry.aborted && state.worker) {
@@ -903,10 +918,29 @@ function startVideoLoop() {
 
 function updateMovieVolumes() {
   for (const entry of state.activeMovies.values()) {
+    entry.autoplayMuted = false;
     entry.video.muted = state.muted;
     entry.video.volume = state.muted
       ? 0
       : Math.max(0, Math.min(1, entry.baseVolume * state.volume));
+  }
+}
+
+function unlockMediaAudio() {
+  if (state.audioCtx && state.audioCtx.state === "suspended") {
+    state.audioCtx.resume().catch(() => {});
+  }
+  for (const entry of state.activeMovies.values()) {
+    if (entry.autoplayMuted) {
+      entry.autoplayMuted = false;
+      entry.video.muted = state.muted;
+      entry.video.volume = state.muted
+        ? 0
+        : Math.max(0, Math.min(1, entry.baseVolume * state.volume));
+    }
+    if (!entry.userPaused && entry.video.paused && !entry.video.ended && entry.video.src) {
+      entry.video.play().catch(() => {});
+    }
   }
 }
 
@@ -1417,6 +1451,7 @@ function attachCanvasInputListeners(canvas) {
 
   canvas.addEventListener("pointerdown", (e) => {
     if (!state.running || !state.worker || e.pointerType === "touch") return;
+    unlockMediaAudio();
     canvas.focus();
     const pt = toCanvasPhysicalPoint(e.clientX, e.clientY);
     state.worker.postMessage({ type: "mouse-move", x: pt.x, y: pt.y });
@@ -1513,6 +1548,8 @@ function attachCanvasInputListeners(canvas) {
 }
 
 const PREVENT_KEYS = new Set([
+  "Enter",
+  "NumpadEnter",
   "Space",
   "ArrowUp",
   "ArrowDown",
@@ -1525,6 +1562,7 @@ const PREVENT_KEYS = new Set([
 
 window.addEventListener("keydown", (e) => {
   if (!state.running || !state.worker) return;
+  unlockMediaAudio();
   if (e.code === "F11" || (e.code === "Enter" && e.altKey)) {
     e.preventDefault();
     toggleFullscreen();

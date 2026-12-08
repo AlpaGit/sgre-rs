@@ -777,8 +777,11 @@ fn new_motion_node(init: MotionNodeInit) -> MotionNode {
         variables: BTreeMap::new(),
         layer_names: init.layer_names,
         layer_overrides: BTreeMap::new(),
+        child_overrides: BTreeMap::new(),
         parent_motion_id: None,
         parent_layer_name: None,
+        child_clip_overridden: false,
+        child_time_overridden: false,
         eval_rev: 0,
     }
 }
@@ -1379,9 +1382,12 @@ fn build_motion_class(
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
                 if let Some(id) = motion_id(args.this(vm)) {
-                    if let Some(m) = sc.borrow_mut().motions.get_mut(&id) {
+                    let mut sg = sc.borrow_mut();
+                    if let Some(m) = sg.motions.get_mut(&id) {
                         m.variables.insert(key, val);
+                        m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }
@@ -1442,8 +1448,12 @@ fn build_motion_class(
                             m.resource_path = path;
                             m.data = Some(data);
                         }
+                        if m.parent_motion_id.is_some() {
+                            m.child_clip_overridden = true;
+                        }
                         m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }
@@ -1489,8 +1499,13 @@ fn build_motion_class(
                         m.tick_count = 0.0;
                         m.playing = true;
                         m.paused = false;
+                        if m.parent_motion_id.is_some() {
+                            m.child_clip_overridden = true;
+                            m.child_time_overridden = true;
+                        }
                         m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                     sg.events.push(HostEvent::MotionPlayed {
                         id,
                         chara,
@@ -1564,7 +1579,12 @@ fn build_motion_class(
                         m.last_time = lt;
                         m.loop_time = lo;
                         m.layer_names = lnames;
+                        if m.parent_motion_id.is_some() {
+                            m.child_clip_overridden = true;
+                        }
+                        m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }
@@ -1588,9 +1608,15 @@ fn build_motion_class(
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
                 if let Some(id) = motion_id(args.this(vm)) {
-                    if let Some(m) = sc.borrow_mut().motions.get_mut(&id) {
+                    let mut sg = sc.borrow_mut();
+                    if let Some(m) = sg.motions.get_mut(&id) {
                         m.tick_count = t;
+                        if m.parent_motion_id.is_some() {
+                            m.child_time_overridden = true;
+                        }
+                        m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }
@@ -1612,9 +1638,15 @@ fn build_motion_class(
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
                 if let Some(id) = motion_id(args.this(vm)) {
-                    if let Some(m) = sc.borrow_mut().motions.get_mut(&id) {
+                    let mut sg = sc.borrow_mut();
+                    if let Some(m) = sg.motions.get_mut(&id) {
                         m.tick_count += dt * m.speed;
+                        if m.parent_motion_id.is_some() {
+                            m.child_time_overridden = true;
+                        }
+                        m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }
@@ -1624,9 +1656,12 @@ fn build_motion_class(
             move |vm, args| {
                 let b = args.bool(vm, 0);
                 if let Some(id) = motion_id(args.this(vm)) {
-                    if let Some(m) = sc.borrow_mut().motions.get_mut(&id) {
+                    let mut sg = sc.borrow_mut();
+                    if let Some(m) = sg.motions.get_mut(&id) {
                         m.visible = b;
+                        m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }
@@ -2192,9 +2227,12 @@ fn build_motion_class(
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
                 if let Some(id) = motion_id(args.this(vm)) {
-                    if let Some(m) = sc.borrow_mut().motions.get_mut(&id) {
+                    let mut sg = sc.borrow_mut();
+                    if let Some(m) = sg.motions.get_mut(&id) {
                         m.opacity = o;
+                        m.eval_rev = m.eval_rev.wrapping_add(1);
                     }
+                    sg.sync_child_motion_to_parent(id);
                 }
                 Ok(Value::Null)
             }

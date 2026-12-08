@@ -269,28 +269,37 @@ fn build_input_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
         .method("getAccelerometerX", |_, _| Ok(Value::Float(0.0)))
         .method("getAccelerometerY", |_, _| Ok(Value::Float(0.0)))
         .method("getAccelerometerZ", |_, _| Ok(Value::Float(0.0)))
+        // Verified `sgre_steam.exe` `sub_1404f47e0` + `script/motionpanel.nut` (`MOUSE_WIDTH = 960`,
+        // `MOUSE_HEIGHT = 540`): returns centered normalized coordinates in `[-1.0, +1.0]` where
+        // `(0, 0)` is screen center, matching `x = pos.x * ::MOUSE_WIDTH; y = pos.y * ::MOUSE_HEIGHT`.
         .method("getMousePos", move |_, _| {
             let sg = s_mpos.borrow();
+            let half_w = (if sg.width > 0 { sg.width } else { 1920 } as f32) * 0.5;
+            let half_h = (if sg.height > 0 { sg.height } else { 1080 } as f32) * 0.5;
+            let nx = (sg.input.cur.mouse_x / half_w) - 1.0;
+            let ny = (sg.input.cur.mouse_y / half_h) - 1.0;
             let tbl = Table::new_ref();
             {
                 let mut t = tbl.borrow_mut();
-                t.insert_str("x", Value::Float(sg.input.cur.mouse_x));
-                t.insert_str("y", Value::Float(sg.input.cur.mouse_y));
+                t.insert_str("x", Value::Float(nx));
+                t.insert_str("y", Value::Float(ny));
             }
             Ok(Value::Table(tbl))
         })
         .method("getMouseMove", move |_, _| {
             let sg = s_mmov.borrow();
+            let half_w = (if sg.width > 0 { sg.width } else { 1920 } as f32) * 0.5;
+            let half_h = (if sg.height > 0 { sg.height } else { 1080 } as f32) * 0.5;
             let tbl = Table::new_ref();
             {
                 let mut t = tbl.borrow_mut();
                 t.insert_str(
                     "x",
-                    Value::Float(sg.input.cur.mouse_x - sg.input.prev_mouse_x),
+                    Value::Float((sg.input.cur.mouse_x - sg.input.prev_mouse_x) / half_w),
                 );
                 t.insert_str(
                     "y",
-                    Value::Float(sg.input.cur.mouse_y - sg.input.prev_mouse_y),
+                    Value::Float((sg.input.cur.mouse_y - sg.input.prev_mouse_y) / half_h),
                 );
             }
             Ok(Value::Table(tbl))
@@ -324,14 +333,18 @@ fn build_input_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
         })
         .method("setMousePos", move |vm, args| {
             let mut sg = s_smpos.borrow_mut();
-            sg.input.cur.mouse_x = args
+            let half_w = (if sg.width > 0 { sg.width } else { 1920 } as f32) * 0.5;
+            let half_h = (if sg.height > 0 { sg.height } else { 1080 } as f32) * 0.5;
+            let nx = args
                 .get(vm, 0)
                 .and_then(Value::to_numeric_f32)
                 .unwrap_or(0.0);
-            sg.input.cur.mouse_y = args
+            let ny = args
                 .get(vm, 1)
                 .and_then(Value::to_numeric_f32)
                 .unwrap_or(0.0);
+            sg.input.cur.mouse_x = (nx + 1.0) * half_w;
+            sg.input.cur.mouse_y = (ny + 1.0) * half_h;
             Ok(Value::Null)
         })
         .method("isMouseEnter", |_, _| Ok(Value::Bool(true)))

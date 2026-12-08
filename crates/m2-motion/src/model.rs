@@ -458,6 +458,23 @@ impl KeyframeCurves {
     };
 }
 
+/// Stencil wipe parameters parsed from `content.stc` on [`LayerType::StencilComposite`]
+/// when `content.mask & 0x2000_0000 != 0` (`sgre_steam.exe` `sub_1405140a0`, `sub_14050cea0`,
+/// `sub_14050bf90`).
+///
+/// `Copy` because all fields are compact scalars.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct StencilWipe {
+    /// Reverse wipe rule direction (`stc.wrv != 0`, flips sampled rule alpha `a` to `1.0 - a`).
+    pub reverse: bool,
+    /// Wipe progress rate in `[0.0, 1.0]` (`stc.wrt`: `0.0` = fully revealed, `1.0` = fully hidden).
+    pub rate: f32,
+    /// Wipe softness in `[0.0, 1.0]` (`stc.wsf`: `0.0` = sharp edge `slope = 1024.0`, `1.0` = soft).
+    pub softness: f32,
+    /// Easing curve index into [`MotionData::easing_curves`] (`stc.wcc`), or `u32::MAX` for linear.
+    pub curve: u32,
+}
+
 /// Evaluated keyframe snapshot parsed from one `frameList` entry (`sub_1405140a0`).
 #[derive(Debug)]
 pub struct Keyframe {
@@ -505,6 +522,8 @@ pub struct Keyframe {
     pub bezier_patch_idx: Option<u32>,
     /// Optional index into [`MotionData::coord_paths`] for curved translation (`content.cp`).
     pub coord_path_idx: Option<u32>,
+    /// Optional stencil wipe parameters (`content.stc`, bit 29 `0x2000_0000`).
+    pub stencil_wipe: Option<StencilWipe>,
 }
 
 /// Bitmask constants for `layer.inheritMask` (`sub_14050d7b0`).

@@ -340,6 +340,12 @@ impl AudioController {
         self.archives.contains(name)
     }
 
+    /// Searches loaded archives for a track matching `label` and returns the owning archive name.
+    #[inline]
+    pub fn find_archive_for_label(&self, label: &str) -> Option<&str> {
+        self.archives.find_archive_for_label(label)
+    }
+
     /// Starts playing `label` from loaded archive `archive`, returning a new `handle: i32`.
     ///
     /// # Errors

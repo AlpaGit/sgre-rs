@@ -97,7 +97,7 @@ function onFrame(now) {
   scheduleNextFrame();
 }
 
-function stopRuntime() {
+function stopRuntime(closeAudioPort = true) {
   running = false;
   cancelNextFrame();
   if (runtime) {
@@ -112,7 +112,7 @@ function stopRuntime() {
     }
     runtime = null;
   }
-  if (audioPort) {
+  if (closeAudioPort && audioPort) {
     try {
       audioPort.close();
     } catch (_) {}
@@ -179,7 +179,8 @@ self.onmessage = async (ev) => {
 
       case "boot": {
         await ensureWasm();
-        stopRuntime();
+        // Keep the AudioWorklet MessagePort established right before `boot` alive.
+        stopRuntime(false);
 
         const localFiles = msg.localFiles instanceof Map ? msg.localFiles : new Map();
         const httpRanges = msg.httpRanges instanceof Map ? msg.httpRanges : new Map();

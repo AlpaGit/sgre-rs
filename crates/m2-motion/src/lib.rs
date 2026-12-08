@@ -38,10 +38,12 @@ pub use model::{
     EmoteTimelineTrack, EmoteVariableDef, EmoteVariablePreset, EyeControlDef, EyebrowControlDef,
     IconDef, IconMesh, Keyframe, KeyframeCurves, KeyframeKind, LayerDef, LayerType, MotionData,
     MotionDef, MotionKind, MouthControlDef, NestedMotionCtrl, NestedMotionRef, ParameterDef,
-    RangeU32, ScreenSize, ShapeType, SplineKnot, SplineSegment, StencilType, TransformOp,
-    VariableKeyframe, VariableTrack, VelvetyBloomDef, VelvetyCatenaryDef, VelvetyCommonParams,
-    VelvetyInventory, VelvetyJellyDef, VelvetyJellyTress, VelvetyPartNode, VelvetyStretchDef,
-    VelvetyStringDef, VelvetyStringTress, VelvetySynchronizeDef, inherit_mask,
+    RangeU32, ScreenSize, ShapeType, SplineKnot, SplineSegment, StencilType, StencilWipe,
+    TransformOp, VariableKeyframe, VariableTrack, VelvetyBloomDef, VelvetyCatenaryDef,
+    VelvetyCommonParams, VelvetyInventory, VelvetyJellyDef, VelvetyJellyTress, VelvetyPartNode,
+    VelvetyStretchDef, VelvetyStringDef, VelvetyStringTress, VelvetySynchronizeDef, inherit_mask,
     normalize_emote_label,
 };
-pub use player::{MotionLayerGetter, MotionLayerSetter, MotionPlayer, PlayFlags};
+pub use player::{
+    ChildMotionOverride, MotionLayerGetter, MotionLayerSetter, MotionPlayer, PlayFlags,
+};
