@@ -9,7 +9,8 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 anyhow = "1"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.8"
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
@@ -19,6 +20,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
+
+[profile.dev.package.ruzstd]
+debug = false
+opt-level = 3
 
 [profile.release]
 opt-level = "s"
