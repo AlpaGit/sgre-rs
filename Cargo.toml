@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "ISC"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+flate2 = "1"
+thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.apk
+*.keystore
+*.log
+.DS_Store

@@ -1,0 +1,10 @@
+[package]
+name = "m2-archive"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "M2LIB mzs/mdf decryption, PSB v2/v3/v4 parser, archive mounts, and streaming WebM decryption"
+
+[dependencies]
+thiserror.workspace = true
