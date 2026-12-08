@@ -1,0 +1,13 @@
+[package]
+name = "m2-media"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Portable M2LIB media decoders: PSB v4 tiled images (BC7/L8/A8), streaming MS-ADPCM/PCM audio, bitmap/vector fonts, and WebM demuxing"
+
+[dependencies]
+m2-archive = { path = "../m2-archive" }
+matroska-demuxer = "0.8"
+texture2ddecoder = "0.1"
+thiserror.workspace = true
