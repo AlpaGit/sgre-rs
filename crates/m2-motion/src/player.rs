@@ -21,11 +21,13 @@ use core::f32::consts::PI;
 use std::collections::HashMap;
 
 use crate::draw::{BlendMode, DrawList, MaskOp, Rect2D, Vertex2D};
+use crate::emote::{EmoteRuntime, TimelinePlayFlags};
 use crate::error::{Error, Result};
 use crate::model::{
     CoordPath, Keyframe, KeyframeKind, LayerDef, LayerType, MotionData, MotionDef, MotionKind,
     ShapeType, StencilType, TransformOp, inherit_mask,
 };
+use crate::velvety::VelvetyRuntime;
 
 /// Degree-to-radian conversion constant (`*(float*)0x1405ff3f4` in `sub_14050ffb0`).
 const DEG_TO_RAD: f32 = PI / 180.0;
@@ -278,6 +280,19 @@ impl ParentContext {
     }
 }
 
+/// Evaluation pass depth controlling how much work `eval_motion_recursive` performs.
+///
+/// `Copy` because it is a fieldless enum.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EvalMode {
+    /// Emit geometry into `DrawList`, compute bounds, apply FFD, and record Velvety anchors.
+    FullDraw,
+    /// Compute world transforms and layer bounds (skipping `DrawList` emission).
+    BoundsOnly,
+    /// Compute world transforms and record Velvety anchors only (skipping vertex loops & FFD).
+    AnchorsOnly,
+}
+
 /// Runtime player and evaluator for a parsed [`MotionData`] document (both standard 2D motions
 /// and E-mote 3.03 rigs).
 ///
@@ -295,8 +310,12 @@ pub struct MotionPlayer<'a> {
     root_scale: f32,
     root_mirror: bool,
     root_offset: [f32; 2],
-    // Shared variable table driving E-mote pose/expression parameters and animated variable tracks.
+    // Shared variable table for standard (non-E-mote) motions.
     variables: HashMap<String, f32>,
+    // Phase-2 E-mote 3.03 live dynamics engine (`Some` iff `data.emote.is_some()`).
+    emote_rt: Option<EmoteRuntime>,
+    // Phase-2 Velvety physics & traveling wind engine (`Some` iff rig declares Velvety modules).
+    velvety_rt: Option<VelvetyRuntime>,
     // Per-layer overrides for the currently selected root motion (resized only on `play`).
     overrides: Vec<LayerOverride>,
     // Fast label -> root-layer-index map rebuilt only when the active root motion changes.
@@ -313,9 +332,19 @@ impl<'a> MotionPlayer<'a> {
     /// Creates a new [`MotionPlayer`] bound to `data`.
     ///
     /// For [`MotionKind::Emote`] rigs, automatically selects `metadata.base.chara` and
-    /// `metadata.base.motion` (with `metadata.scale` and `metadata.mirror`) so the character is
-    /// immediately ready for variable control and evaluation.
+    /// `metadata.base.motion` (with `metadata.scale` and `metadata.mirror`), initializes E-mote
+    /// live dynamics (timelines, transitions, clamping, selectors, blink/eye/eyebrow/mouth
+    /// automata) and Velvety physics so the character is immediately ready for playback.
     pub fn new(data: &'a MotionData) -> Self {
+        let (emote_rt, velvety_rt) = match &data.emote {
+            Some(emote) => {
+                let ert = EmoteRuntime::new(data, emote);
+                let vrt = VelvetyRuntime::new(data, emote, &ert);
+                (Some(ert), vrt)
+            }
+            None => (None, None),
+        };
+
         let mut player = Self {
             data,
             chara_idx: None,
@@ -328,6 +357,8 @@ impl<'a> MotionPlayer<'a> {
             root_mirror: false,
             root_offset: [0.0, 0.0],
             variables: HashMap::new(),
+            emote_rt,
+            velvety_rt,
             overrides: Vec::new(),
             layer_label_index: HashMap::new(),
             eval_pool: Vec::new(),
@@ -339,10 +370,12 @@ impl<'a> MotionPlayer<'a> {
             player.root_scale = if emote.scale > 0.0 { emote.scale } else { 1.0 };
             player.root_mirror = emote.mirror;
             if !emote.base_chara.is_empty() && player.set_chara(&emote.base_chara).is_ok() {
-                let _ = player.play(&emote.base_motion, PlayFlags::NONE);
+                // Keep the structural E-mote base motion (`タイムライン構造`) parked at frame 0:
+                // E-mote animation is driven by `timelineControl`, variables, automata, and
+                // Velvety physics, whereas advancing the structural timeline clock can hit an
+                // authored `Empty` end marker (e.g. `t = 200` on `フェイリスac_イベント衣装`).
+                let _ = player.play(&emote.base_motion, PlayFlags::PAUSED);
             }
-            // Initialize all E-mote selectors at input `0` (matching `sub_1402d8810` -> `sub_1402d8c20(this, 0, 0, 0)`).
-            player.apply_all_emote_selectors();
         }
 
         player
@@ -542,81 +575,292 @@ impl<'a> MotionPlayer<'a> {
 
     /// Advances playback by `dt_frames` (in 60 Hz frame units, scaled by [`Self::speed`]).
     ///
-    /// Also updates any motion-level animated variable tracks (`motion.variable`).
+    /// For [`MotionKind::Emote`] rigs, steps E-mote live dynamics (active main & differential
+    /// timelines, timed variable transitions, eye/eyebrow/mouth automata, automatic blink,
+    /// clamping, selectors) and Velvety physics + traveling wind with fixed `<= 1.0` frame
+    /// sub-stepping and **zero heap allocations**.
     pub fn advance(&mut self, dt_frames: f32) {
-        let Some(motion_idx) = self.motion_idx else {
-            return;
-        };
-        if !self.playing {
-            return;
-        }
-        let mdef = &self.data.motions[motion_idx as usize];
-        let next = self.frame + dt_frames * self.speed;
-        let last = mdef.last_time;
+        if let Some(motion_idx) = self.motion_idx
+            && self.playing
+        {
+            let mdef = &self.data.motions[motion_idx as usize];
+            let next = self.frame + dt_frames * self.speed;
+            let last = mdef.last_time;
 
-        if last <= 0.0 {
-            self.frame = 0.0;
-            if !self.looping {
-                self.playing = false;
-            }
-            return;
-        }
-
-        if next >= last {
-            if self.looping {
-                let loop_start = if mdef.loop_time >= 0.0 && mdef.loop_time < last {
-                    mdef.loop_time
-                } else {
-                    0.0
-                };
-                let span = (last - loop_start).max(f32::EPSILON);
-                self.frame = loop_start + (next - loop_start).rem_euclid(span);
-            } else {
-                self.frame = last;
-                self.playing = false;
-            }
-        } else if next < 0.0 {
-            if self.looping {
-                let loop_start = if mdef.loop_time >= 0.0 && mdef.loop_time < last {
-                    mdef.loop_time
-                } else {
-                    0.0
-                };
-                let span = (last - loop_start).max(f32::EPSILON);
-                self.frame = loop_start + (next - loop_start).rem_euclid(span);
-            } else {
+            if last <= 0.0 {
                 self.frame = 0.0;
-                self.playing = false;
+                if !self.looping {
+                    self.playing = false;
+                }
+            } else if next >= last {
+                if self.looping {
+                    let loop_start = if mdef.loop_time >= 0.0 && mdef.loop_time < last {
+                        mdef.loop_time
+                    } else {
+                        0.0
+                    };
+                    let span = (last - loop_start).max(f32::EPSILON);
+                    self.frame = loop_start + (next - loop_start).rem_euclid(span);
+                } else {
+                    self.frame = last;
+                    self.playing = false;
+                }
+            } else if next < 0.0 {
+                if self.looping {
+                    let loop_start = if mdef.loop_time >= 0.0 && mdef.loop_time < last {
+                        mdef.loop_time
+                    } else {
+                        0.0
+                    };
+                    let span = (last - loop_start).max(f32::EPSILON);
+                    self.frame = loop_start + (next - loop_start).rem_euclid(span);
+                } else {
+                    self.frame = 0.0;
+                    self.playing = false;
+                }
+            } else {
+                self.frame = next;
             }
-        } else {
-            self.frame = next;
+        }
+
+        // Step Phase-2 E-mote live dynamics and Velvety physics in synchronized `<= 1.0` frame
+        // sub-steps even when the structural root motion (`タイムライン構造`, `last_time == 0`) is
+        // stationary.
+        let scaled_dt = dt_frames * self.speed.max(0.0);
+        if scaled_dt.is_finite()
+            && scaled_dt > 0.0
+            && let Some(emote) = &self.data.emote
+        {
+            let mut remaining = scaled_dt.min(600.0);
+            while remaining > 0.0 {
+                let sub_dt = remaining.min(1.0);
+                remaining -= sub_dt;
+                if let Some(rt) = &mut self.emote_rt {
+                    rt.step(emote, sub_dt);
+                }
+                if self.velvety_rt.is_some() {
+                    self.refresh_velvety_anchors();
+                    if let (Some(vrt), Some(ert)) = (&mut self.velvety_rt, &self.emote_rt) {
+                        vrt.step(emote, ert, sub_dt);
+                    }
+                }
+            }
         }
     }
 
-    /// Sets a named runtime variable (drives `parameterize` layers and E-mote pose/expression
-    /// variables such as `head_LR`, `head_UD`, `face_eye_open`, `face_talk`, `face_eyebrow`,
-    /// `pose_*`).
+    /// Sets a named runtime variable immediately (duration `0.0`).
     ///
-    /// If `name` drives an E-mote [`crate::EmoteSelectorControl`], its target `fade_*` variables
-    /// are updated automatically (`sub_1402d8c20`). Updating already-present variables performs
-    /// zero heap allocation.
+    /// On E-mote rigs, updates selectors, 2D clamps, and eye/eyebrow/mouth controllers
+    /// immediately. Updating already-present variables performs zero heap allocation.
     pub fn set_variable(&mut self, name: &str, value: f32) {
-        self.set_variable_raw(name, value);
-        self.apply_emote_selector_for(name, value);
+        self.set_variable_timed(name, value, 0.0, 0.0);
     }
 
-    /// Returns the current value of variable `name`, or `0.0` if unset (`sub_14051bf10`).
+    /// Sets a named runtime variable with a timed E-mote transition (`duration_frames` in 60 Hz
+    /// frames and E-mote `easing` parameter from `sub_14053ba60`).
+    ///
+    /// Variables listed in `immediateControl` / `instantVariableList` snap immediately regardless
+    /// of `duration_frames`. On non-E-mote motions, sets the variable immediately.
+    pub fn set_variable_timed(
+        &mut self,
+        name: &str,
+        value: f32,
+        duration_frames: f32,
+        easing: f32,
+    ) {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.set_variable_timed(emote, name, value, duration_frames, easing);
+        } else {
+            self.set_variable_raw(name, value);
+        }
+    }
+
+    /// Sets multiple named variables together with a shared transition `duration_frames` and
+    /// `easing`.
+    pub fn set_variables(&mut self, vars: &[(&str, f32)], duration_frames: f32, easing: f32) {
+        for &(name, value) in vars {
+            self.set_variable_timed(name, value, duration_frames, easing);
+        }
+    }
+
+    /// Returns the current effective value of variable `name`, or `0.0` if unset (`sub_14051bf10`).
     #[inline]
     pub fn get_variable(&self, name: &str) -> f32 {
-        self.variables.get(name).copied().unwrap_or(0.0)
+        if let Some(rt) = &self.emote_rt {
+            rt.get_variable(name)
+        } else {
+            self.variables.get(name).copied().unwrap_or(0.0)
+        }
     }
 
     /// Clears all runtime variables back to their default `0.0` state (re-initializing any E-mote
     /// selector targets to their neutral `0` state) while preserving capacity.
     #[inline]
     pub fn clear_variables(&mut self) {
-        self.variables.clear();
-        self.apply_all_emote_selectors();
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.clear_variables(emote);
+        } else {
+            self.variables.clear();
+        }
+    }
+
+    /// Starts playing a named E-mote timeline (`playTimeline`, `sub_1402ccc90`).
+    ///
+    /// Returns `true` if the rig is an E-mote rig and `name` matched a timeline in
+    /// `metadata.timelineControl` (with fullwidth ASCII normalization per `sub_1402d32f0`).
+    pub fn play_timeline(&mut self, name: &str, flags: TimelinePlayFlags) -> bool {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.play_timeline(emote, name, flags)
+        } else {
+            false
+        }
+    }
+
+    /// Starts playing a differential E-mote timeline additively in parallel with existing timelines.
+    pub fn start_diff_timeline(&mut self, name: &str) -> bool {
+        self.play_timeline(
+            name,
+            TimelinePlayFlags::PARALLEL.with(TimelinePlayFlags::DIFFERENCE),
+        )
+    }
+
+    /// Stops an active E-mote timeline by name (`stopTimeline`, `sub_1402d2ab0`).
+    pub fn stop_timeline(&mut self, name: &str) -> bool {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.stop_timeline(emote, name)
+        } else {
+            false
+        }
+    }
+
+    /// Stops an active differential E-mote timeline by name.
+    #[inline]
+    pub fn stop_diff_timeline(&mut self, name: &str) -> bool {
+        self.stop_timeline(name)
+    }
+
+    /// Stops every currently active E-mote timeline.
+    pub fn stop_all_timelines(&mut self) {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.stop_all_timelines(emote);
+        }
+    }
+
+    /// Returns `true` if the named E-mote timeline is currently active.
+    #[inline]
+    pub fn is_timeline_playing(&self, name: &str) -> bool {
+        self.emote_rt
+            .as_ref()
+            .is_some_and(|rt| rt.is_timeline_playing(name))
+    }
+
+    /// Sets or transitions the blend ratio (`[0.0, 1.0]`) of an active E-mote timeline
+    /// (`setTimelineBlendRatio`, `sub_1402cf300`).
+    pub fn set_timeline_blend_ratio(
+        &mut self,
+        name: &str,
+        ratio: f32,
+        duration_frames: f32,
+        easing: f32,
+    ) -> bool {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.set_timeline_blend_ratio(emote, name, ratio, duration_frames, easing)
+        } else {
+            false
+        }
+    }
+
+    /// Returns the current blend ratio of an active E-mote timeline, or `0.0` if inactive.
+    #[inline]
+    pub fn timeline_blend_ratio(&self, name: &str) -> f32 {
+        self.emote_rt
+            .as_ref()
+            .map_or(0.0, |rt| rt.timeline_blend_ratio(name))
+    }
+
+    /// Starts (if inactive) and fades in a differential E-mote timeline from `0.0` to `1.0`
+    /// (`fadeInTimeline`, `sub_1402c0140`).
+    pub fn fade_in_timeline(&mut self, name: &str, duration_frames: f32, easing: f32) -> bool {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.fade_in_timeline(emote, name, duration_frames, easing)
+        } else {
+            false
+        }
+    }
+
+    /// Fades an active E-mote timeline out to `0.0` and stops it automatically on completion
+    /// (`fadeOutTimeline`, `sub_1402c03b0`).
+    pub fn fade_out_timeline(&mut self, name: &str, duration_frames: f32, easing: f32) -> bool {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.fade_out_timeline(emote, name, duration_frames, easing)
+        } else {
+            false
+        }
+    }
+
+    /// Enables or disables automatic eye blinking (`setBlinkEnabled`, `0x1402b2ef0`).
+    pub fn set_blink_enabled(&mut self, enabled: bool) {
+        if let Some(rt) = &mut self.emote_rt {
+            rt.set_blink_enabled(enabled);
+        }
+    }
+
+    /// Returns whether automatic eye blinking is enabled.
+    #[inline]
+    pub fn blink_enabled(&self) -> bool {
+        self.emote_rt.as_ref().is_some_and(|rt| rt.blink_enabled())
+    }
+
+    /// Sets the deterministic PRNG seed for automatic eye blinking and traveling wind gusts.
+    pub fn set_rng_seed(&mut self, seed: u64) {
+        if let Some(rt) = &mut self.emote_rt {
+            rt.set_rng_seed(seed);
+        }
+        if let Some(vrt) = &mut self.velvety_rt {
+            vrt.set_rng_seed(seed);
+        }
+    }
+
+    /// Drives live audio RMS lip-sync in `[0.0, 1.0]` (`mouthControl.talkLabel`).
+    ///
+    /// Compatible with timeline-driven mouth animations: when set to `0.0` and decayed, timeline
+    /// lip-sync passes through undisturbed.
+    pub fn set_mouth_level(&mut self, level: f32) {
+        if let Some(rt) = &mut self.emote_rt {
+            rt.set_mouth_level(level);
+        }
+    }
+
+    /// Returns the current smoothed audio lip-sync level in `[0.0, 1.0]`.
+    #[inline]
+    pub fn mouth_level(&self) -> f32 {
+        self.emote_rt.as_ref().map_or(0.0, |rt| rt.mouth_level())
+    }
+
+    /// Starts the traveling wind gust generator for Velvety physics
+    /// (`startWind`, `sub_1402d23e0`).
+    pub fn set_wind(&mut self, start: f32, goal: f32, speed: f32, pow_min: f32, pow_max: f32) {
+        if let Some(vrt) = &mut self.velvety_rt {
+            vrt.set_wind(start, goal, speed, pow_min, pow_max);
+        }
+    }
+
+    /// Stops spawning new wind gusts (`stopWind`, `sub_1402b3b50`).
+    pub fn stop_wind(&mut self) {
+        if let Some(vrt) = &mut self.velvety_rt {
+            vrt.stop_wind();
+        }
+    }
+
+    /// Snaps all active E-mote variable transitions and timeline fades immediately and resets all
+    /// Velvety physics bodies to zero-velocity rest pose (`skip`, `sub_1402d1890`).
+    pub fn skip_physics(&mut self) {
+        if let (Some(emote), Some(rt)) = (&self.data.emote, &mut self.emote_rt) {
+            rt.skip(emote);
+        }
+        if let Some(vrt) = &mut self.velvety_rt {
+            vrt.skip();
+        }
     }
 
     #[inline]
@@ -626,49 +870,6 @@ impl<'a> MotionPlayer<'a> {
         } else {
             // Allocates key once on first insertion; subsequent updates reuse the existing entry.
             self.variables.insert(name.to_owned(), value);
-        }
-    }
-
-    /// Evaluates every E-mote selector controller against its current input variable
-    /// (`sub_1402d8810` / `sub_1402d8c20`).
-    fn apply_all_emote_selectors(&mut self) {
-        let Some(emote) = &self.data.emote else {
-            return;
-        };
-        for sel in &emote.selectors {
-            let val = self.get_variable(&sel.input_var).round() as i32;
-            for opt in &sel.options {
-                if opt.target_var.is_empty() {
-                    continue;
-                }
-                let matched = opt.ranges.iter().any(|r| r.lower <= val && val <= r.upper);
-                let out = if matched { opt.on_value } else { opt.off_value };
-                self.set_variable_raw(&opt.target_var, out);
-            }
-        }
-    }
-
-    /// Evaluates any E-mote selector controller bound to `input_var` (`sub_1402d8c20`).
-    fn apply_emote_selector_for(&mut self, input_var: &str, raw_value: f32) {
-        let Some(emote) = &self.data.emote else {
-            return;
-        };
-        if emote.selectors.is_empty() {
-            return;
-        }
-        let val = raw_value.round() as i32;
-        for sel in &emote.selectors {
-            if sel.input_var != input_var {
-                continue;
-            }
-            for opt in &sel.options {
-                if opt.target_var.is_empty() {
-                    continue;
-                }
-                let matched = opt.ranges.iter().any(|r| r.lower <= val && val <= r.upper);
-                let out = if matched { opt.on_value } else { opt.off_value };
-                self.set_variable_raw(&opt.target_var, out);
-            }
         }
     }
 
@@ -743,7 +944,15 @@ impl<'a> MotionPlayer<'a> {
         let root_len = self.data.motions[motion_idx as usize].layers.len as usize;
         self.root_eval_len = root_len;
 
-        self.eval_motion_recursive(motion_idx, root_time, root_ctx, true, 0, Some(draw_list));
+        self.eval_motion_recursive(
+            motion_idx,
+            root_time,
+            root_ctx,
+            true,
+            0,
+            EvalMode::FullDraw,
+            Some(draw_list),
+        );
     }
 
     /// Evaluates layer transforms and bounds without emitting vertices into a [`DrawList`].
@@ -759,23 +968,76 @@ impl<'a> MotionPlayer<'a> {
         root_ctx.pos[1] = self.root_offset[1];
         let root_time = self.effective_motion_time(motion_idx, self.frame);
         self.root_eval_len = self.data.motions[motion_idx as usize].layers.len as usize;
-        self.eval_motion_recursive(motion_idx, root_time, root_ctx, true, 0, None);
+        self.eval_motion_recursive(
+            motion_idx,
+            root_time,
+            root_ctx,
+            true,
+            0,
+            EvalMode::BoundsOnly,
+            None,
+        );
     }
 
-    /// Evaluates motion-level variable tracks (`motion.variable`) into `self.variables` for the
-    /// given time (if the motion has animated variable tracks).
+    /// Lightweight transform-only pass capturing kinematic anchors for Velvety physics without
+    /// running vertex emission, FFD deformation, or bounds loops.
+    fn refresh_velvety_anchors(&mut self) {
+        let Some(motion_idx) = self.motion_idx else {
+            return;
+        };
+        self.eval_pool.clear();
+        self.ffd_pool.clear();
+        let mut root_ctx = ParentContext::root(self.root_scale, self.root_mirror);
+        root_ctx.pos[0] = self.root_offset[0];
+        root_ctx.pos[1] = self.root_offset[1];
+        let root_time = self.effective_motion_time(motion_idx, self.frame);
+        self.root_eval_len = self.data.motions[motion_idx as usize].layers.len as usize;
+        self.eval_motion_recursive(
+            motion_idx,
+            root_time,
+            root_ctx,
+            true,
+            0,
+            EvalMode::AnchorsOnly,
+            None,
+        );
+    }
+
+    /// Evaluates motion-level variable tracks (`motion.variable`) into `self.variables` (or
+    /// `self.emote_rt`) for the given time.
     fn apply_motion_variable_tracks(&mut self, motion_idx: u32, time: f32) {
         let mdef = &self.data.motions[motion_idx as usize];
         if mdef.variable_tracks.is_empty() {
             return;
         }
+        let start = mdef.variable_tracks.start as usize;
         let tracks = &self.data.variable_tracks[mdef.variable_tracks.as_range()];
-        for track in tracks {
-            let kfs = &self.data.variable_keyframes[track.keyframes.as_range()];
-            if let Some(val) = sample_variable_track(kfs, time) {
-                self.set_variable_raw(track.name.as_str(), val);
-                self.apply_emote_selector_for(track.name.as_str(), val);
+        if let Some(rt) = &mut self.emote_rt {
+            for (rel, track) in tracks.iter().enumerate() {
+                let kfs = &self.data.variable_keyframes[track.keyframes.as_range()];
+                if let Some(val) = sample_variable_track(kfs, time) {
+                    rt.set_motion_track_value(start + rel, val);
+                }
             }
+        } else {
+            for track in tracks {
+                let kfs = &self.data.variable_keyframes[track.keyframes.as_range()];
+                if let Some(val) = sample_variable_track(kfs, time) {
+                    self.set_variable_raw(track.name.as_str(), val);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn parameter_var_value(&self, motion_idx: u32, param_rel: usize) -> f32 {
+        let mdef = &self.data.motions[motion_idx as usize];
+        if let Some(rt) = &self.emote_rt {
+            rt.param_value(mdef.parameters.start as usize + param_rel)
+        } else if let Some(param) = self.data.motion_parameters(motion_idx).get(param_rel) {
+            self.variables.get(&param.id).copied().unwrap_or(0.0)
+        } else {
+            0.0
         }
     }
 
@@ -785,12 +1047,13 @@ impl<'a> MotionPlayer<'a> {
         if let Some(p_idx) = mdef.parameterize {
             let params = self.data.motion_parameters(motion_idx);
             if let Some(param) = params.get(p_idx as usize) {
-                return param.evaluate(self.get_variable(&param.id));
+                return param.evaluate(self.parameter_var_value(motion_idx, p_idx as usize));
             }
         }
         fallback_time
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_motion_recursive(
         &mut self,
         motion_idx: u32,
@@ -798,6 +1061,7 @@ impl<'a> MotionPlayer<'a> {
         parent_ctx: ParentContext,
         is_root: bool,
         depth: usize,
+        mode: EvalMode,
         mut draw_list: Option<&mut DrawList>,
     ) {
         if depth >= MAX_NESTED_DEPTH {
@@ -806,6 +1070,8 @@ impl<'a> MotionPlayer<'a> {
 
         self.apply_motion_variable_tracks(motion_idx, motion_time);
 
+        let mdef = &self.data.motions[motion_idx as usize];
+        let layer_global_start = mdef.layers.start as usize;
         let layers = self.data.motion_layers(motion_idx);
         let params = self.data.motion_parameters(motion_idx);
         let layer_count = layers.len();
@@ -851,7 +1117,9 @@ impl<'a> MotionPlayer<'a> {
             // otherwise uses `motion_time`.
             let layer_time = match layer.parameterize {
                 Some(p_idx) => match params.get(p_idx as usize) {
-                    Some(param) => param.evaluate(self.get_variable(&param.id)),
+                    Some(param) => {
+                        param.evaluate(self.parameter_var_value(motion_idx, p_idx as usize))
+                    }
                     None => motion_time,
                 },
                 None => motion_time,
@@ -1084,69 +1352,106 @@ impl<'a> MotionPlayer<'a> {
                 ));
             }
 
+            // Record kinematic anchor for Velvety physics in O(1) when this layer is tracked.
+            let global_layer_idx = layer_global_start + i;
+            if let Some(vrt) = &mut self.velvety_rt {
+                vrt.record_layer_anchor(global_layer_idx, [world_pos[0], world_pos[1]], world_mat);
+            }
+
             // Collect active FFD Bezier patches from ancestors (from root downward) plus self.
             let mut ffd_indices = [0u16; MAX_FFD_STACK];
             let mut ffd_count = 0usize;
-            if (layer.inherit_mask & inherit_mask::BLOCK_MESH_TRANSFORM) == 0 {
-                for &idx in &parent_ctx.ffd_indices[..parent_ctx.ffd_count] {
-                    if ffd_count < MAX_FFD_STACK {
-                        ffd_indices[ffd_count] = idx;
-                        ffd_count += 1;
-                    }
-                }
-                // Walk local motion ancestors from oldest to immediate parent.
-                let mut local_anc = [0u16; MAX_FFD_STACK];
-                let mut local_anc_len = 0usize;
-                let mut cur = layer.parent_rel;
-                while cur >= 0 && local_anc_len < MAX_FFD_STACK {
-                    let st = self.eval_pool[eval_base + cur as usize];
-                    if let Some(fidx) = st.child_ffd_idx {
-                        local_anc[local_anc_len] = fidx;
-                        local_anc_len += 1;
-                    }
-                    cur = layers[cur as usize].parent_rel;
-                }
-                for k in (0..local_anc_len).rev() {
-                    if ffd_count < MAX_FFD_STACK {
-                        ffd_indices[ffd_count] = local_anc[k];
-                        ffd_count += 1;
-                    }
-                }
-            }
-
-            // Build self FFD lattice if `meshTransform == 1` and a Bezier patch is present.
             let mut child_ffd_idx: Option<u16> = None;
-            if layer.mesh_transform
-                && let Some(patch) = sample.bezier_patch
-                && let Some(icon_idx) = sample.icon_idx
-                && let Some(icon) = self.data.icons.get(icon_idx as usize)
-                && icon.width > 0.0
-                && icon.height > 0.0
-            {
-                let total_ox = icon.origin_x + sample.origin[0];
-                let total_oy = icon.origin_y + sample.origin[1];
-                let base_x = world_pos[0] - (world_mat[0] * total_ox + world_mat[1] * total_oy);
-                let base_y = world_pos[1] - (world_mat[2] * total_ox + world_mat[3] * total_oy);
-                let domain = [
-                    world_mat[0] * icon.width,
-                    world_mat[1] * icon.height,
-                    base_x,
-                    world_mat[2] * icon.width,
-                    world_mat[3] * icon.height,
-                    base_y,
-                ];
-                if let Some(ffd) = ActiveFfd::from_domain(domain, &patch)
-                    && self.ffd_pool.len() < u16::MAX as usize
-                {
-                    let idx = self.ffd_pool.len() as u16;
-                    self.ffd_pool.push(ffd);
-                    if ffd_count < MAX_FFD_STACK {
-                        ffd_indices[ffd_count] = idx;
-                        ffd_count += 1;
+
+            if mode != EvalMode::AnchorsOnly {
+                if (layer.inherit_mask & inherit_mask::BLOCK_MESH_TRANSFORM) == 0 {
+                    for &idx in &parent_ctx.ffd_indices[..parent_ctx.ffd_count] {
+                        if ffd_count < MAX_FFD_STACK {
+                            ffd_indices[ffd_count] = idx;
+                            ffd_count += 1;
+                        }
                     }
-                    // `meshSyncChildMask & 8 != 0` propagates FFD to children (`sub_140521fe0`).
-                    if (layer.mesh_sync_child_mask & 8) != 0 {
-                        child_ffd_idx = Some(idx);
+                    // Walk local motion ancestors from oldest to immediate parent.
+                    let mut local_anc = [0u16; MAX_FFD_STACK];
+                    let mut local_anc_len = 0usize;
+                    let mut cur = layer.parent_rel;
+                    while cur >= 0 && local_anc_len < MAX_FFD_STACK {
+                        let st = self.eval_pool[eval_base + cur as usize];
+                        if let Some(fidx) = st.child_ffd_idx {
+                            local_anc[local_anc_len] = fidx;
+                            local_anc_len += 1;
+                        }
+                        cur = layers[cur as usize].parent_rel;
+                    }
+                    for k in (0..local_anc_len).rev() {
+                        if ffd_count < MAX_FFD_STACK {
+                            ffd_indices[ffd_count] = local_anc[k];
+                            ffd_count += 1;
+                        }
+                    }
+                }
+
+                // Compute icon domain once if either an authored keyframe FFD or a Velvety FFD
+                // patch applies to this layer (`sub_140528050`).
+                let authored_patch = if layer.mesh_transform {
+                    sample.bezier_patch
+                } else {
+                    None
+                };
+                let velvety_patch = self
+                    .velvety_rt
+                    .as_ref()
+                    .and_then(|vrt| vrt.patch_for_layer(global_layer_idx))
+                    .copied();
+
+                if (authored_patch.is_some() || velvety_patch.is_some())
+                    && let Some(icon_idx) = sample.icon_idx
+                    && let Some(icon) = self.data.icons.get(icon_idx as usize)
+                    && icon.width > 0.0
+                    && icon.height > 0.0
+                {
+                    let total_ox = icon.origin_x + sample.origin[0];
+                    let total_oy = icon.origin_y + sample.origin[1];
+                    let base_x = world_pos[0] - (world_mat[0] * total_ox + world_mat[1] * total_oy);
+                    let base_y = world_pos[1] - (world_mat[2] * total_ox + world_mat[3] * total_oy);
+                    let domain = [
+                        world_mat[0] * icon.width,
+                        world_mat[1] * icon.height,
+                        base_x,
+                        world_mat[2] * icon.width,
+                        world_mat[3] * icon.height,
+                        base_y,
+                    ];
+
+                    if let Some(patch) = authored_patch
+                        && let Some(ffd) = ActiveFfd::from_domain(domain, &patch)
+                        && self.ffd_pool.len() < u16::MAX as usize
+                    {
+                        let idx = self.ffd_pool.len() as u16;
+                        self.ffd_pool.push(ffd);
+                        if ffd_count < MAX_FFD_STACK {
+                            ffd_indices[ffd_count] = idx;
+                            ffd_count += 1;
+                        }
+                        // `meshSyncChildMask & 8 != 0` propagates FFD to children (`sub_140521fe0`).
+                        if (layer.mesh_sync_child_mask & 8) != 0 {
+                            child_ffd_idx = Some(idx);
+                        }
+                    }
+
+                    if let Some(vpatch) = velvety_patch
+                        && let Some(ffd) = ActiveFfd::from_domain(domain, &vpatch)
+                        && self.ffd_pool.len() < u16::MAX as usize
+                    {
+                        let idx = self.ffd_pool.len() as u16;
+                        self.ffd_pool.push(ffd);
+                        if ffd_count < MAX_FFD_STACK {
+                            ffd_indices[ffd_count] = idx;
+                            ffd_count += 1;
+                        }
+                        if child_ffd_idx.is_none() && (layer.mesh_sync_child_mask & 8) != 0 {
+                            child_ffd_idx = Some(idx);
+                        }
                     }
                 }
             }
@@ -1162,7 +1467,8 @@ impl<'a> MotionPlayer<'a> {
             let self_visible = ov.visible && world_opa > 0.0 && !tint_alpha_zero;
 
             // Emit drawable geometry for `LayerType::Obj` and `LayerType::StencilComposite`.
-            if self_visible
+            if mode != EvalMode::AnchorsOnly
+                && self_visible
                 && matches!(
                     layer.layer_type,
                     LayerType::Obj | LayerType::StencilComposite
@@ -1244,6 +1550,7 @@ impl<'a> MotionPlayer<'a> {
                     child_ctx,
                     false,
                     depth + 1,
+                    mode,
                     draw_list.as_deref_mut(),
                 );
             }
@@ -2803,6 +3110,7 @@ mod tests {
             bust_control_count: 0,
             parts_control_count: 0,
             velvety: VelvetyInventory::default(),
+            dynamics: crate::model::EmoteDynamics::default(),
         });
 
         let mut player = MotionPlayer::new(&data);
@@ -2824,5 +3132,670 @@ mod tests {
         player.clear_variables();
         assert_eq!(player.get_variable("fade_eye_a"), 100.0);
         assert_eq!(player.get_variable("fade_eye_b"), 0.0);
+    }
+
+    fn make_synthetic_emote_data() -> MotionData {
+        use crate::model::{
+            BlinkParamDef, ClampControlDef, ClampType, ControlGraphDef, EmoteDynamics,
+            EmoteMetadata, EmoteTimelineDef, EmoteTimelineKeyframe, EmoteTimelineSpan,
+            EmoteTimelineTrack, EyeControlDef, EyebrowControlDef, MouthControlDef, VelvetyBloomDef,
+            VelvetyCatenaryDef, VelvetyCommonParams, VelvetyInventory, VelvetyJellyDef,
+            VelvetyJellyTress, VelvetyStretchDef, VelvetyStringDef, VelvetyStringTress,
+            VelvetySynchronizeDef,
+        };
+
+        let mut data = make_synthetic_motion();
+        data.kind = MotionKind::Emote;
+
+        // Add `head_LR` parameter driving a sprite layer horizontally so Velvety physics sees
+        // real kinematic anchor motion when `head_LR` changes.
+        data.parameters.push(ParameterDef {
+            id: "head_LR".to_owned(),
+            range_begin: -100.0,
+            range_end: 100.0,
+            division: 200.0,
+            discretization: false,
+            enabled: true,
+        });
+        data.parameters.push(ParameterDef {
+            id: "face_talk".to_owned(),
+            range_begin: 0.0,
+            range_end: 10.0,
+            division: 10.0,
+            discretization: false,
+            enabled: true,
+        });
+
+        let head_param_rel = 0u16;
+        let head_param_start = (data.parameters.len() - 2) as u32;
+        let base_kf = Keyframe {
+            time: 0.0,
+            kind: KeyframeKind::Interpolated,
+            coord: [-200.0, 0.0, 0.0],
+            icon_idx: Some(0),
+            ..data.keyframes[2]
+        };
+        let end_kf = Keyframe {
+            time: 200.0,
+            kind: KeyframeKind::Step,
+            coord: [200.0, 0.0, 0.0],
+            icon_idx: Some(0),
+            ..data.keyframes[2]
+        };
+        let kf_start = data.keyframes.len() as u32;
+        data.keyframes.push(base_kf);
+        data.keyframes.push(end_kf);
+
+        let layer_start = data.layers.len() as u32;
+        let uids = [
+            "uid-hair-string",
+            "uid-hair-sync",
+            "uid-chest-jelly",
+            "uid-skirt-bloom",
+            "uid-cord-catenary",
+            "uid-band-stretch",
+        ];
+        for (idx, uid) in uids.iter().enumerate() {
+            data.layers.push(LayerDef {
+                label: format!("part_{idx}"),
+                uid: Some((*uid).to_owned()),
+                layer_type: LayerType::Obj,
+                stencil_type: StencilType::None,
+                shape: ShapeType::Point,
+                parent_rel: -1,
+                subtree_end_rel: (idx + 1) as u32,
+                inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+                transform_order: TransformOp::DEFAULT_ORDER,
+                rotate_transition: 0,
+                parameterize: Some(head_param_rel),
+                has_color_modifier: false,
+                mesh_transform: false,
+                mesh_sync_child_mask: 0,
+                mesh_division: 4,
+                mesh_combine: false,
+                keyframes: RangeU32::new(kf_start, 2),
+            });
+        }
+
+        let emote_motion_idx = data.motions.len() as u32;
+        data.motions.push(MotionDef {
+            name: "emote_base".to_owned(),
+            last_time: 0.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(layer_start, uids.len() as u32),
+            parameters: RangeU32::new(head_param_start, 2),
+            variable_tracks: RangeU32::EMPTY,
+        });
+        data.charas[0].motions = RangeU32::new(0, emote_motion_idx + 1);
+
+        // Timeline keyframes:
+        // 0: Main timeline "main_pose": head_LR = 20 at t=0
+        // 1: Static diff timeline "diff_tilt": head_LR = +30 at t=0
+        // 2: Looping diff timeline "diff_sway": head_LR oscillates 0 -> 40 -> 0 over 0..20 (loops 0..20)
+        // 3: Diff talk timeline "diff_talk": face_talk = 5 at t=0
+        let timeline_keyframes = vec![
+            // tl 0 track 0
+            EmoteTimelineKeyframe {
+                time: 0.0,
+                empty: false,
+                value: 20.0,
+                easing: 0.0,
+            },
+            // tl 1 track 0
+            EmoteTimelineKeyframe {
+                time: 0.0,
+                empty: false,
+                value: 30.0,
+                easing: 0.0,
+            },
+            // tl 2 track 0
+            EmoteTimelineKeyframe {
+                time: 0.0,
+                empty: false,
+                value: 0.0,
+                easing: 0.0,
+            },
+            EmoteTimelineKeyframe {
+                time: 10.0,
+                empty: false,
+                value: 40.0,
+                easing: 0.0,
+            },
+            EmoteTimelineKeyframe {
+                time: 20.0,
+                empty: false,
+                value: 0.0,
+                easing: 0.0,
+            },
+            // tl 3 track 0
+            EmoteTimelineKeyframe {
+                time: 0.0,
+                empty: false,
+                value: 5.0,
+                easing: 0.0,
+            },
+        ];
+        let timeline_tracks = vec![
+            EmoteTimelineTrack {
+                label: "head_LR".to_owned(),
+                keyframes: RangeU32::new(0, 1),
+            },
+            EmoteTimelineTrack {
+                label: "head_LR".to_owned(),
+                keyframes: RangeU32::new(1, 1),
+            },
+            EmoteTimelineTrack {
+                label: "head_LR".to_owned(),
+                keyframes: RangeU32::new(2, 3),
+            },
+            EmoteTimelineTrack {
+                label: "face_talk".to_owned(),
+                keyframes: RangeU32::new(5, 1),
+            },
+        ];
+        let timelines = vec![
+            EmoteTimelineDef {
+                label: "main_pose".to_owned(),
+                diff: false,
+                last_time: -1.0,
+                loop_time: -1.0,
+            },
+            EmoteTimelineDef {
+                label: "diff_tilt".to_owned(),
+                diff: true,
+                last_time: -1.0,
+                loop_time: -1.0,
+            },
+            EmoteTimelineDef {
+                label: "diff_sway".to_owned(),
+                diff: true,
+                last_time: 20.0,
+                loop_time: 0.0,
+            },
+            EmoteTimelineDef {
+                label: "diff_talk".to_owned(),
+                diff: true,
+                last_time: -1.0,
+                loop_time: -1.0,
+            },
+        ];
+        let timeline_spans = vec![
+            EmoteTimelineSpan {
+                loop_begin: -1.0,
+                loop_end: -1.0,
+                tracks: RangeU32::new(0, 1),
+                normalized_label: "main_pose".to_owned(),
+            },
+            EmoteTimelineSpan {
+                loop_begin: -1.0,
+                loop_end: -1.0,
+                tracks: RangeU32::new(1, 1),
+                normalized_label: "diff_tilt".to_owned(),
+            },
+            EmoteTimelineSpan {
+                loop_begin: 0.0,
+                loop_end: 20.0,
+                tracks: RangeU32::new(2, 1),
+                normalized_label: "diff_sway".to_owned(),
+            },
+            EmoteTimelineSpan {
+                loop_begin: -1.0,
+                loop_end: -1.0,
+                tracks: RangeU32::new(3, 1),
+                normalized_label: "diff_talk".to_owned(),
+            },
+        ];
+
+        let dynamics = EmoteDynamics {
+            timeline_spans,
+            timeline_tracks,
+            timeline_keyframes,
+            transitions: vec![
+                "head_LR".to_owned(),
+                "head_UD".to_owned(),
+                "body_LR".to_owned(),
+                "body_UD".to_owned(),
+            ],
+            clamps: vec![
+                ClampControlDef {
+                    label: "head".to_owned(),
+                    var_lr: "head_LR".to_owned(),
+                    var_ud: "head_UD".to_owned(),
+                    min: -100.0,
+                    max: 100.0,
+                    clamp_type: ClampType::SmoothSquareToDisk,
+                },
+                ClampControlDef {
+                    label: "body".to_owned(),
+                    var_lr: "body_LR".to_owned(),
+                    var_ud: "body_UD".to_owned(),
+                    min: -100.0,
+                    max: 100.0,
+                    clamp_type: ClampType::RadialDisk,
+                },
+            ],
+            immediate_vars: vec!["face_tears".to_owned()],
+            blink_params: vec![
+                BlinkParamDef {
+                    id: "empty".to_owned(),
+                    label: "none".to_owned(),
+                    interval_min_frames: 0.0,
+                    interval_max_frames: 0.0,
+                    close_frames: 0.0,
+                    hold_frames: 0.0,
+                    open_frames: 0.0,
+                },
+                BlinkParamDef {
+                    id: "fast".to_owned(),
+                    label: "fast".to_owned(),
+                    interval_min_frames: 10.0,
+                    interval_max_frames: 20.0,
+                    close_frames: 3.0,
+                    hold_frames: 2.0,
+                    open_frames: 3.0,
+                },
+            ],
+            eye_controls: vec![EyeControlDef {
+                label: "face_eye_open".to_owned(),
+                var_l: "face_eye_open_l".to_owned(),
+                var_r: "face_eye_open_r".to_owned(),
+                var_b: "face_eye_blink".to_owned(),
+                begin_frame: 0.0,
+                end_frame: 10.0,
+                blink_enabled: true,
+                parameter_id: "fast".to_owned(),
+                blink_interval_min: 10.0,
+                blink_interval_max: 20.0,
+                blink_frame_count: 8.0,
+                graph: ControlGraphDef {
+                    edges: vec![[-10.0, 20.0], [50.0, 50.0]],
+                    nodes: vec![vec![5.0, 50.0]],
+                },
+            }],
+            eyebrow_controls: vec![EyebrowControlDef {
+                label: "face_eyebrow".to_owned(),
+                begin_frame: 0.0,
+                graph: ControlGraphDef {
+                    edges: vec![[0.0, 10.0], [20.0, 30.0]],
+                    nodes: vec![vec![10.0, 20.0]],
+                },
+            }],
+            mouth_controls: vec![MouthControlDef {
+                label: "face_mouth".to_owned(),
+                talk_label: "face_talk".to_owned(),
+                begin_frame: 0.0,
+            }],
+            stereovision_vars: Vec::new(),
+            velvety_common: Some(VelvetyCommonParams {
+                ppm: 500.0,
+                max_depth: 1,
+                reference_layer: "move_LR".to_owned(),
+            }),
+            velvety_parts_tree: Vec::new(),
+            velvety_strings: vec![VelvetyStringDef {
+                uid: "uid-hair-string".to_owned(),
+                ppm: 500.0,
+                size_h: 0.2,
+                size_v: 0.4,
+                origin_x: 0.5,
+                origin_y: 0.0,
+                gravity: 9.8,
+                elastic: 6.0,
+                friction_top: 6.0,
+                friction_bottom: 6.0,
+                straightness: 0.5,
+                sensitivity: 1.0,
+                speed: 1.0,
+                coord_scale_h: 1.0,
+                coord_scale_v: 1.0,
+                default_rot: 0.0,
+                default_rot_as_gravity: true,
+                vertical_lock: true,
+                num_per_meter: 10.0,
+                sub_step: 1,
+                speed_variables: Vec::new(),
+                tresses: vec![VelvetyStringTress {
+                    top_x: 0.5,
+                    top_y: 0.0,
+                    bottom_x: 0.5,
+                    bottom_y: 1.0,
+                }],
+            }],
+            velvety_jellies: vec![VelvetyJellyDef {
+                uid: "uid-chest-jelly".to_owned(),
+                ppm: 500.0,
+                size_h: 0.25,
+                size_v: 0.25,
+                elastic_h: 6.0,
+                elastic_v: 6.0,
+                friction: 6.0,
+                sensitivity: 1.0,
+                speed: 1.0,
+                stretch_factor: 0.5,
+                tilt_factor: 0.5,
+                limit_length_ratio: 2.0,
+                weight: 1.0,
+                coord_scale_h: 1.0,
+                coord_scale_v: 1.0,
+                sub_step: 2,
+                speed_variables: Vec::new(),
+                fixes: vec![[0.5, 0.0]],
+                tresses: vec![VelvetyJellyTress {
+                    x: 0.5,
+                    y: 0.5,
+                    r: 0.3,
+                }],
+            }],
+            velvety_blooms: vec![VelvetyBloomDef {
+                uid: "uid-skirt-bloom".to_owned(),
+                ppm: 500.0,
+                size_h: 0.3,
+                size_v: 0.4,
+                center_x: 0.5,
+                center_y: 0.2,
+                elastic: 6.0,
+                friction: 6.0,
+                limit_length_ratio: 2.0,
+                pitch_weight: 0.5,
+                rotate_weight: 0.5,
+                trapezium_weight: 0.5,
+                twist_weight: 0.5,
+                speed: 1.0,
+                coord_scale_h: 1.0,
+                coord_scale_v: 1.0,
+                sub_step: 1,
+                speed_variables: Vec::new(),
+            }],
+            velvety_catenaries: vec![VelvetyCatenaryDef {
+                uid: "uid-cord-catenary".to_owned(),
+                ppm: 500.0,
+                size_h: 0.5,
+                size_v: 0.3,
+                gravity: 9.8,
+                gravity_direction_deg: 90.0,
+                elastic: 6.0,
+                friction_top: 6.0,
+                friction_bottom: 6.0,
+                length_ratio: 1.5,
+                bottom_ratio: 0.5,
+                speed: 1.0,
+                coord_scale_h: 1.0,
+                coord_scale_v: 1.0,
+                sub_step: 1,
+                speed_variables: Vec::new(),
+                fixes: vec![[0.1, 0.4], [0.9, 0.4]],
+                points: Vec::new(),
+            }],
+            velvety_stretches: vec![VelvetyStretchDef {
+                uid: "uid-band-stretch".to_owned(),
+                ppm: 500.0,
+                size_h: 0.3,
+                size_v: 0.3,
+                origin_x: 0.5,
+                origin_y: 0.5,
+                fixes: vec![[0.0, 0.5]],
+            }],
+            velvety_syncs: vec![VelvetySynchronizeDef {
+                uid: "uid-hair-sync".to_owned(),
+                source_uid: "uid-hair-string".to_owned(),
+                weight: 0.5,
+                weight_horizontal: 1.0,
+                weight_vertical: 1.0,
+                flip_horizontal: true,
+                flip_vertical: false,
+            }],
+        };
+
+        data.emote = Some(EmoteMetadata {
+            version: 1.0,
+            format: "emote".to_owned(),
+            base_chara: "ui".to_owned(),
+            base_motion: "emote_base".to_owned(),
+            scale: 1.0,
+            mirror: false,
+            variables: Vec::new(),
+            timelines,
+            selectors: Vec::new(),
+            blink_param_count: 2,
+            mouth_control_count: 1,
+            eye_control_count: 1,
+            eyebrow_control_count: 1,
+            hair_control_count: 0,
+            bust_control_count: 0,
+            parts_control_count: 0,
+            velvety: VelvetyInventory {
+                has_common_params: true,
+                catenary_count: 1,
+                jelly_count: 1,
+                stretch_count: 1,
+                string_count: 1,
+                bloom_count: 1,
+                wind_count: 0,
+                sync_count: 1,
+            },
+            dynamics,
+        });
+        data
+    }
+
+    #[test]
+    fn emote_diff_timelines_mixing_fade_and_loop() {
+        let data = make_synthetic_emote_data();
+        let mut player = MotionPlayer::new(&data);
+
+        // Main timeline sets `head_LR = 20`.
+        assert!(player.play_timeline("main_pose", TimelinePlayFlags::NONE));
+        assert!((player.get_variable("head_LR") - 20.0).abs() < 1e-3);
+
+        // Fade in static diff timeline (`+30`) over 10 frames: halfway -> +15 -> total 35.
+        assert!(player.fade_in_timeline("diff_tilt", 10.0, 0.0));
+        assert!(player.is_timeline_playing("diff_tilt"));
+        player.advance(5.0);
+        assert!((player.timeline_blend_ratio("diff_tilt") - 0.5).abs() < 1e-3);
+        assert!((player.get_variable("head_LR") - 35.0).abs() < 1e-2);
+        player.advance(5.0);
+        assert!((player.get_variable("head_LR") - 50.0).abs() < 1e-2);
+
+        // Layer a second looping diff timeline (`0 -> 40 -> 0` over 20 frames) at ratio 0.5.
+        assert!(player.start_diff_timeline("diff_sway"));
+        assert!(player.set_timeline_blend_ratio("diff_sway", 0.5, 0.0, 0.0));
+        player.advance(10.0);
+        // At t=10: `diff_sway = 40`, ratio 0.5 => +20 on top of 50 = 70.
+        assert!((player.get_variable("head_LR") - 70.0).abs() < 1.0);
+        // Advance 20 more frames: loops cleanly back to t=10 -> still ~70!
+        player.advance(20.0);
+        assert!(player.is_timeline_playing("diff_sway"));
+        assert!((player.get_variable("head_LR") - 70.0).abs() < 1.5);
+
+        // Fade out `diff_tilt` over 4 frames: stops automatically on completion.
+        assert!(player.fade_out_timeline("diff_tilt", 4.0, 0.0));
+        player.advance(4.0);
+        assert!(!player.is_timeline_playing("diff_tilt"));
+        assert!(player.stop_diff_timeline("diff_sway"));
+        assert!((player.get_variable("head_LR") - 20.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn emote_timed_transitions_immediate_and_clamps() {
+        let data = make_synthetic_emote_data();
+        let mut player = MotionPlayer::new(&data);
+
+        // Timed transition with quadratic ease-in (`easing = 1.0` => t^2): at t=0.5 -> 25% of 80 = 20.
+        player.set_variable_timed("head_LR", 80.0, 10.0, 1.0);
+        player.advance(5.0);
+        assert!((player.get_variable("head_LR") - 20.0).abs() < 1e-2);
+        player.advance(5.0);
+        assert!((player.get_variable("head_LR") - 80.0).abs() < 1e-2);
+
+        // `immediateControl` variable snaps immediately despite non-zero duration.
+        player.set_variable_timed("face_tears", 10.0, 20.0, 0.0);
+        assert!((player.get_variable("face_tears") - 10.0).abs() < 1e-5);
+
+        // `ClampType::SmoothSquareToDisk` on `(head_LR, head_UD)`: corner `(100, 100)` maps
+        // strictly inside the disk (`r <= 100`), while axial `(100, 0)` stays `100`.
+        player.set_variables(&[("head_LR", 100.0), ("head_UD", 100.0)], 0.0, 0.0);
+        let hlr = player.get_variable("head_LR");
+        let hud = player.get_variable("head_UD");
+        assert!((hlr - hud).abs() < 1e-3);
+        assert!(hlr.hypot(hud) <= 100.01 && hlr < 75.0);
+
+        player.set_variables(&[("head_LR", 100.0), ("head_UD", 0.0)], 0.0, 0.0);
+        assert!((player.get_variable("head_LR") - 100.0).abs() < 1e-3);
+
+        // `ClampType::RadialDisk` on `(body_LR, body_UD)`: `(100, 100)` clamps to `(70.71, 70.71)`.
+        player.set_variables(&[("body_LR", 100.0), ("body_UD", 100.0)], 0.0, 0.0);
+        let blr = player.get_variable("body_LR");
+        let bud = player.get_variable("body_UD");
+        assert!((blr.hypot(bud) - 100.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn emote_blink_automaton_suppression_and_graph_transitions() {
+        let data = make_synthetic_emote_data();
+        let mut p1 = MotionPlayer::new(&data);
+        let mut p2 = MotionPlayer::new(&data);
+        p1.set_rng_seed(42);
+        p2.set_rng_seed(42);
+
+        // Two players with identical seeds must blink on identical frames and reach closed=10.
+        let mut saw_blink_peak = false;
+        let mut returned_open = false;
+        for _ in 0..60 {
+            p1.advance(1.0);
+            p2.advance(1.0);
+            let v1 = p1.get_variable("face_eye_open");
+            let v2 = p2.get_variable("face_eye_open");
+            assert!((v1 - v2).abs() < 1e-6);
+            if v1 > 9.0 {
+                saw_blink_peak = true;
+            }
+            if saw_blink_peak && v1 < 0.5 {
+                returned_open = true;
+            }
+        }
+        assert!(saw_blink_peak, "seeded blink should close eyes to endFrame");
+        assert!(returned_open, "blink should reopen eyes after holdTime");
+
+        // Suppression: when eyes are in special expression outside `[0, 10]` (e.g. `50`), blink
+        // must not overwrite `face_eye_open`.
+        p1.set_variable("face_eye_open", 50.0);
+        for _ in 0..60 {
+            p1.advance(1.0);
+            assert!((p1.get_variable("face_eye_open") - 50.0).abs() < 1e-4);
+        }
+
+        // Disabling blink stops all automatic blink modulation.
+        p1.set_variable("face_eye_open", 0.0);
+        p1.set_blink_enabled(false);
+        assert!(!p1.blink_enabled());
+        for _ in 0..60 {
+            p1.advance(1.0);
+            assert!((p1.get_variable("face_eye_open") - 0.0).abs() < 1e-5);
+        }
+
+        // `eyebrowControl` graph transition from `0` to `30` via portal `(10 <-> 20)`:
+        // total continuous distance = |10 - 0| + |30 - 20| = 20, never passing through gap `(10, 20)`.
+        p1.set_variable_timed("face_eyebrow", 30.0, 20.0, 0.0);
+        for _ in 0..20 {
+            p1.advance(1.0);
+            let eb = p1.get_variable("face_eyebrow");
+            assert!(
+                eb <= 10.01 || eb >= 19.99,
+                "eyebrow graph must portal across (10, 20), got {eb}"
+            );
+        }
+        assert!((p1.get_variable("face_eyebrow") - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn emote_mouth_lip_sync_and_timeline_compatibility() {
+        let data = make_synthetic_emote_data();
+        let mut player = MotionPlayer::new(&data);
+
+        // RMS level 0.8 drives `face_talk` smoothly toward `8.0` (mapped to talk_range `[0, 10]`).
+        player.set_mouth_level(0.8);
+        for _ in 0..15 {
+            player.advance(1.0);
+        }
+        assert!(player.mouth_level() > 0.75);
+        assert!(player.get_variable("face_talk") > 7.5);
+
+        // Timeline `diff_talk` (`face_talk = 5.0`) remains compatible: when RMS decays to 0,
+        // timeline value `5.0` shines through cleanly.
+        assert!(player.start_diff_timeline("diff_talk"));
+        player.set_mouth_level(0.0);
+        for _ in 0..40 {
+            player.advance(1.0);
+        }
+        assert!(player.mouth_level() < 0.01);
+        assert!((player.get_variable("face_talk") - 5.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn velvety_physics_impulse_wind_sync_skip_and_stability() {
+        let data = make_synthetic_emote_data();
+        let mut player = MotionPlayer::new(&data);
+        let mut dl_rest = DrawList::new();
+        let mut dl_dyn = DrawList::new();
+
+        // Warm up rest pose (captures initial anchor with zero impulse).
+        player.advance(1.0);
+        player.evaluate(&mut dl_rest);
+        assert_eq!(dl_rest.commands().len(), 6);
+
+        // Sudden head movement triggers inertial physics deformation across all 6 Velvety parts.
+        player.set_variable("head_LR", 90.0);
+        player.advance(1.0);
+        player.evaluate(&mut dl_dyn);
+        let mut dl_kin_only = DrawList::new();
+        // Compare against skipped (purely kinematic, rest-pose physics) at the same `head_LR = 90`.
+        let mut player_kin = MotionPlayer::new(&data);
+        player_kin.set_variable("head_LR", 90.0);
+        player_kin.skip_physics();
+        player_kin.evaluate(&mut dl_kin_only);
+
+        // With active Velvety FFD, layers subdivide into deformed grids (more vertices than plain
+        // 4-vertex quads) and show real non-zero displacement.
+        assert!(
+            dl_dyn.vertices().len() > dl_kin_only.vertices().len(),
+            "Velvety FFD should deform target parts (dyn={} verts vs kin={} verts)",
+            dl_dyn.vertices().len(),
+            dl_kin_only.vertices().len()
+        );
+        for v in dl_dyn.vertices() {
+            assert!(v.pos[0].is_finite() && v.pos[1].is_finite());
+            assert!(v.uv[0] >= 0.0 && v.uv[0] <= 1.0 && v.uv[1] >= 0.0 && v.uv[1] <= 1.0);
+        }
+
+        // `skip_physics()` immediately resets all velocities and deformations back to exact rest.
+        player.skip_physics();
+        player.evaluate(&mut dl_dyn);
+        assert_eq!(dl_dyn.vertices().len(), dl_kin_only.vertices().len());
+
+        // Traveling wind deforms hair even while the character stays completely stationary.
+        player.advance(1.0); // initialize anchor at rest
+        player.set_wind(-2.0, 2.0, 3.0, 1.5, 2.5);
+        for _ in 0..20 {
+            player.advance(1.0);
+        }
+        player.evaluate(&mut dl_dyn);
+        assert!(
+            dl_dyn.vertices().len() > dl_kin_only.vertices().len(),
+            "traveling wind should deform Velvety hair/cloth layers"
+        );
+
+        // Stress test: extreme `dt` and rapid pose teleports must produce zero NaN/Inf.
+        player.stop_wind();
+        for step in 0..20 {
+            player.set_variable("head_LR", if step % 2 == 0 { -100.0 } else { 100.0 });
+            player.advance(15.0);
+            player.evaluate(&mut dl_dyn);
+            for v in dl_dyn.vertices() {
+                assert!(v.pos[0].is_finite() && v.pos[1].is_finite());
+                assert!(v.uv[0].is_finite() && v.uv[1].is_finite());
+            }
+        }
     }
 }

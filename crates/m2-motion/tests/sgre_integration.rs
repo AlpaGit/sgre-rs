@@ -438,3 +438,253 @@ fn evaluate_ui_motions_and_emote_rigs_with_benchmarks() {
         );
     }
 }
+
+#[test]
+fn emote_phase2_live_dynamics_300_frames_all_40_rigs() {
+    let Some(data_dir) = sgre_data_dir() else {
+        eprintln!("Skipping SGRE Phase-2 integration test: SGRE_DIR is not set.");
+        return;
+    };
+    let seed = sgre_key();
+    let mut reader = open_motion_archive(&data_dir, &seed);
+    let entries: Vec<_> = reader
+        .index()
+        .iter()
+        .collect::<m2_archive::Result<Vec<_>>>()
+        .expect("iterate motion index");
+
+    let mut raw_buf = Vec::new();
+    let mut emote_rigs_tested = 0usize;
+    let mut total_frames_evaluated = 0usize;
+    let mut total_timelines = 0usize;
+    let mut total_transitions = 0usize;
+    let mut total_clamps = 0usize;
+    let mut total_strings = 0usize;
+    let mut total_jellies = 0usize;
+    let mut total_blooms = 0usize;
+    let mut total_catenaries = 0usize;
+    let mut total_stretches = 0usize;
+    let mut total_syncs = 0usize;
+    let mut rigs_with_blink = 0usize;
+
+    let bench_rigs = ["牧瀬紅莉栖ab", "椎名まゆりac", "阿万音鈴羽a"];
+    let mut draw_list = DrawList::new();
+
+    for (name, info) in &entries {
+        reader
+            .read_entry_by_info_into(name, *info, &mut raw_buf)
+            .unwrap_or_else(|e| panic!("failed to read `{name}`: {e}"));
+        let psb =
+            PsbRef::parse(&raw_buf).unwrap_or_else(|e| panic!("failed to parse PSB `{name}`: {e}"));
+        let motion = MotionData::parse(psb)
+            .unwrap_or_else(|e| panic!("failed to parse MotionData `{name}`: {e}"));
+        if motion.kind != MotionKind::Emote {
+            continue;
+        }
+        let em = motion
+            .emote
+            .as_ref()
+            .expect("Emote motion must have metadata");
+        let dyn_def = &em.dynamics;
+
+        emote_rigs_tested += 1;
+        total_timelines += em.timelines.len();
+        total_transitions += dyn_def.transitions.len();
+        total_clamps += dyn_def.clamps.len();
+        total_strings += dyn_def.velvety_strings.len();
+        total_jellies += dyn_def.velvety_jellies.len();
+        total_blooms += dyn_def.velvety_blooms.len();
+        total_catenaries += dyn_def.velvety_catenaries.len();
+        total_stretches += dyn_def.velvety_stretches.len();
+        total_syncs += dyn_def.velvety_syncs.len();
+
+        assert_eq!(
+            em.timelines.len(),
+            dyn_def.timeline_spans.len(),
+            "rig `{name}` timeline_spans mismatch"
+        );
+
+        let mut player = MotionPlayer::new(&motion);
+        player.set_rng_seed(0x5EED_2026_0000_0001 + emote_rigs_tested as u64);
+
+        let main_tl = em
+            .timelines
+            .iter()
+            .enumerate()
+            .find(|(idx, t)| !t.diff && !dyn_def.timeline_spans[*idx].tracks.is_empty())
+            .map(|(_, t)| t.label.as_str());
+        let diff_tl = em
+            .timelines
+            .iter()
+            .enumerate()
+            .find(|(idx, t)| t.diff && !dyn_def.timeline_spans[*idx].tracks.is_empty())
+            .map(|(_, t)| t.label.as_str());
+
+        if let Some(tl) = main_tl {
+            assert!(
+                player.play_timeline(tl, m2_motion::TimelinePlayFlags::NONE),
+                "rig `{name}` failed to start main timeline `{tl}`"
+            );
+        }
+
+        // Pre-warm draw_list with one active physics + wind + diff timeline burst so steady-state
+        // capacity can be verified across all remaining frames.
+        player.set_wind(-1.5, 1.5, 2.5, 0.6, 1.4);
+        if let Some(dtl) = diff_tl {
+            assert!(player.fade_in_timeline(dtl, 20.0, 0.0));
+        }
+        player.set_variables(
+            &[("head_LR", 45.0), ("head_UD", 20.0), ("body_LR", 25.0)],
+            15.0,
+            0.0,
+        );
+        player.set_mouth_level(0.75);
+
+        let mut saw_blink_change = false;
+        let initial_eye = player.get_variable("face_eye_open");
+        let mut steady_caps: Option<(usize, usize, usize)> = None;
+        let mut steady_reallocs = 0usize;
+
+        let t_sim = Instant::now();
+        for f in 0u32..300 {
+            // Scripted live choreography across 5 seconds (300 frames at 60 Hz).
+            match f {
+                45 => {
+                    player.set_variables(
+                        &[("head_LR", -55.0), ("head_UD", -25.0), ("body_LR", -30.0)],
+                        25.0,
+                        1.0,
+                    );
+                }
+                110 => {
+                    if let Some(dtl) = diff_tl {
+                        assert!(player.set_timeline_blend_ratio(dtl, 0.6, 15.0, 0.0));
+                    }
+                    player.set_variables(
+                        &[("head_LR", 60.0), ("head_UD", 30.0), ("body_LR", 20.0)],
+                        20.0,
+                        -1.0,
+                    );
+                }
+                180 => {
+                    player.stop_wind();
+                    if let Some(dtl) = diff_tl {
+                        assert!(player.fade_out_timeline(dtl, 20.0, 0.0));
+                    }
+                    player.set_variables(
+                        &[("head_LR", 0.0), ("head_UD", 0.0), ("body_LR", 0.0)],
+                        20.0,
+                        0.0,
+                    );
+                }
+                240 => {
+                    player.skip_physics();
+                    player.set_variables(&[("head_LR", 35.0), ("head_UD", -15.0)], 15.0, 0.0);
+                }
+                _ => {}
+            }
+
+            // Modulate audio RMS lip-sync wave for the first 210 frames, then silence.
+            let mouth_rms = if f < 210 {
+                0.5 + 0.5 * ((f as f32) * 0.25).sin()
+            } else {
+                0.0
+            };
+            player.set_mouth_level(mouth_rms);
+
+            player.advance(1.0);
+            player.evaluate(&mut draw_list);
+            total_frames_evaluated += 1;
+
+            let eye_now = player.get_variable("face_eye_open");
+            if (eye_now - initial_eye).abs() > 0.5 {
+                saw_blink_change = true;
+            }
+
+            assert_valid_draw_list(name, &draw_list, motion.atlases.len());
+            assert!(
+                !draw_list.commands().is_empty(),
+                "rig `{name}` frame {f} produced zero draw commands"
+            );
+
+            // Track steady-state capacity stability after frame 30 (all dynamic parts active).
+            if f == 30 {
+                steady_caps = Some(draw_list.capacities());
+            } else if let Some(prev) = steady_caps
+                && draw_list.capacities() != prev
+            {
+                steady_reallocs += 1;
+                steady_caps = Some(draw_list.capacities());
+            }
+        }
+        let elapsed_us = t_sim.elapsed().as_secs_f64() * 1_000_000.0;
+        let us_per_frame = elapsed_us / 300.0;
+
+        if saw_blink_change {
+            rigs_with_blink += 1;
+        }
+
+        // Dedicated steady-state zero-reallocation check + clean release benchmark on the 3 hero rigs.
+        if bench_rigs.contains(&name.as_str()) {
+            let mut bench_dl = DrawList::new();
+            // Warm up DrawList across a full motion sweep so its buffers reach peak size.
+            player.set_wind(-1.5, 1.5, 2.5, 0.5, 1.5);
+            for w in 0..30 {
+                let a = ((w as f32) * 0.2).sin() * 45.0;
+                player.set_variable("head_LR", a);
+                player.set_mouth_level(0.5 + 0.5 * ((w as f32) * 0.3).sin());
+                player.advance(1.0);
+                player.evaluate(&mut bench_dl);
+            }
+            let caps_before = bench_dl.capacities();
+            let iters = 300u32;
+            let t_bench = Instant::now();
+            for f in 0..iters {
+                let a = ((f as f32) * 0.1).sin() * 45.0;
+                player.set_variable("head_LR", a);
+                player.set_mouth_level(0.5 + 0.5 * ((f as f32) * 0.25).sin());
+                player.advance(1.0);
+                player.evaluate(&mut bench_dl);
+            }
+            let bench_us = t_bench.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
+            assert_eq!(
+                bench_dl.capacities(),
+                caps_before,
+                "hero rig `{name}` reallocated DrawList during steady-state Phase-2 loop"
+            );
+            eprintln!(
+                "Phase-2 HERO `{name}`: 300f_choreo={us_per_frame:.1} us/f, steady_bench={bench_us:.1} us/f, cmds={}, verts={}, tris={}, tls={}, trans={}, clamps={}, velvety(str={},jel={},blm={},cat={},strch={},sync={})",
+                bench_dl.commands().len(),
+                bench_dl.vertices().len(),
+                bench_dl.indices().len() / 3,
+                em.timelines.len(),
+                dyn_def.transitions.len(),
+                dyn_def.clamps.len(),
+                dyn_def.velvety_strings.len(),
+                dyn_def.velvety_jellies.len(),
+                dyn_def.velvety_blooms.len(),
+                dyn_def.velvety_catenaries.len(),
+                dyn_def.velvety_stretches.len(),
+                dyn_def.velvety_syncs.len(),
+            );
+        }
+
+        // On non-bench rigs, allow at most occasional topology transitions (e.g. selector swapping
+        // in a larger mesh), never unbounded per-frame growth.
+        assert!(
+            steady_reallocs <= 4,
+            "rig `{name}` reallocated DrawList {steady_reallocs} times during 300-frame run"
+        );
+    }
+
+    assert_eq!(emote_rigs_tested, 40, "expected 40 E-mote rigs in SGRE");
+    assert_eq!(total_frames_evaluated, 40 * 300);
+    assert!(
+        rigs_with_blink >= 30,
+        "expected automatic blink activity across rigs, saw {rigs_with_blink}/40"
+    );
+
+    eprintln!(
+        "Phase-2 40-RIG SUMMARY: rigs={emote_rigs_tested}/40, frames={total_frames_evaluated} (0 NaN/Inf, all UVs in [0,1]), blinked_rigs={rigs_with_blink}/40, timelines={total_timelines}, transitions={total_transitions}, clamps={total_clamps}, velvety(string={total_strings}, jelly={total_jellies}, bloom={total_blooms}, catenary={total_catenaries}, stretch={total_stretches}, sync={total_syncs})"
+    );
+}
