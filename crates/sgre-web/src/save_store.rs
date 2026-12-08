@@ -385,6 +385,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, SaveImportError> {
 }
 
 struct JsonCursor<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -392,6 +393,7 @@ struct JsonCursor<'a> {
 impl<'a> JsonCursor<'a> {
     fn new(s: &'a str) -> Self {
         Self {
+            src: s,
             bytes: s.as_bytes(),
             pos: 0,
         }
@@ -422,6 +424,21 @@ impl<'a> JsonCursor<'a> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
         while self.pos < self.bytes.len() {
+            // Fast O(N) scan of unescaped UTF-8 span directly from `&str` (no per-byte UTF-8 re-check).
+            let span_start = self.pos;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > span_start {
+                out.push_str(&self.src[span_start..self.pos]);
+            }
+            if self.pos >= self.bytes.len() {
+                break;
+            }
             let b = self.bytes[self.pos];
             self.pos += 1;
             match b {
@@ -457,18 +474,7 @@ impl<'a> JsonCursor<'a> {
                         _ => return Err(SaveImportError::InvalidJson("unknown escape")),
                     }
                 }
-                _ => {
-                    // Advance full UTF-8 character slice starting at `self.pos - 1`.
-                    let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| SaveImportError::InvalidJson("invalid utf-8 in string"))?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or(SaveImportError::InvalidJson("empty utf-8 char"))?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
+                _ => unreachable!("inner scan stops only on '\"' or '\\\\'"),
             }
         }
         Err(SaveImportError::InvalidJson("unterminated string"))
@@ -688,6 +694,29 @@ mod tests {
         assert_eq!(
             store.import_json("{\"format\":\"wrong\",\"entries\":[]}", false),
             Err(SaveImportError::UnsupportedFormat)
+        );
+    }
+
+    #[test]
+    fn import_large_save_is_linear_time() {
+        let mut store = WebSaveStore::new();
+        // Simulate a 1 MiB binary syssave (~1.33 MiB base64 JSON payload).
+        let big: Vec<u8> = (0..(1024 * 1024)).map(|i| (i & 0xff) as u8).collect();
+        store.save("syssave", "0", &big).unwrap();
+        let exported = store.export_json();
+
+        let t0 = std::time::Instant::now();
+        let mut restored = WebSaveStore::new();
+        let count = restored.import_json(&exported, false).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(count, 1);
+        assert_eq!(
+            restored.load("syssave", "0").unwrap().unwrap().as_ref(),
+            big.as_slice()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "importing a 1 MiB save took too long ({elapsed:?}), O(N^2) regression?"
         );
     }
 }
