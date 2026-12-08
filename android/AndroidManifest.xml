@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pure-Rust NativeActivity (no Java code): android-activity enters `android_main` in libsgre_android.so. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.sgrers.app">
+
+    <!-- Remote pack streaming (HTTP 206 Range via pack_url.txt or SGRE_PACK_URL). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- wgpu prefers Vulkan on Android and falls back cleanly to OpenGL ES 3.0. -->
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:version="0x401000"
+        android:required="false" />
+    <uses-feature
+        android:glEsVersion="0x00030000"
+        android:required="true" />
+
+    <!-- extractNativeLibs="false": libsgre_android.so stays stored (uncompressed, 16 KiB-aligned)
+         inside the APK and is mmap'd directly.
+         enableOnBackInvokedCallback="false": deliver Back / edge-swipe Back as KEYCODE_BACK so
+         the game maps it to KEY_B (cancel/menu) instead of terminating the activity. -->
+    <application
+        android:label="STEINS;GATE RE:BOOT"
+        android:hasCode="false"
+        android:extractNativeLibs="false"
+        android:enableOnBackInvokedCallback="false"
+        android:appCategory="game">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="sgre_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
