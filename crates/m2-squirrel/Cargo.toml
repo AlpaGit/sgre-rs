@@ -8,3 +8,7 @@ description = "Pure-Rust Squirrel 2.2.4 bytecode loader, disassembler, and virtu
 
 [dependencies]
 thiserror.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+ruzstd.workspace = true
