@@ -276,9 +276,9 @@ pub fn write_instruction(
         }
         Opcode::Yield => {
             if ins.arg0 == 0xFF {
-                write!(out, "null (resume_dst=r{})", ins.arg0)
+                write!(out, "null")
             } else {
-                write!(out, "r{} (resume_dst=r{})", ins.arg1, ins.arg0)
+                write!(out, "r{} (flag={})", ins.arg1, ins.arg0)
             }
         }
         Opcode::Resume => write!(out, "r{} <- resume r{}", ins.arg0, ins.arg1),

@@ -133,6 +133,7 @@ enum Tok {
     LBracket,
     RBracket,
     Dot,
+    Ellipsis,
     Comma,
     Colon,
     ColonColon,
@@ -173,6 +174,21 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, VmError> {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Varargs `...`
+        if b == b'.' && bytes.get(i + 1) == Some(&b'.') && bytes.get(i + 2) == Some(&b'.') {
+            out.push(Tok::Ellipsis);
+            i += 3;
             continue;
         }
         // String literal `"..."` or `'...'`
@@ -602,10 +618,18 @@ impl<'a> ExprParser<'a> {
                 self.pos += 2;
                 self.tail_call_allowed = false;
                 let val = self.parse_expr()?;
-                if !is_newslot && self.locals.contains_key(&name) {
-                    self.locals.insert(name, val.clone());
+                if is_newslot {
+                    let key = Value::string(&name);
+                    if self.vm.raw_set(&self.env, key, val.clone()).is_err() {
+                        self.vm.set_global(&name, val.clone());
+                    }
+                } else if let Some(slot) = self.locals.get_mut(&name) {
+                    *slot = val.clone();
                 } else {
-                    self.vm.set_global(&name, val.clone());
+                    let key = Value::string(&name);
+                    if self.vm.set_slot(&self.env, &key, val.clone()).is_err() {
+                        self.vm.set_global(&name, val.clone());
+                    }
                 }
                 return Ok(val);
             }
@@ -995,9 +1019,13 @@ impl<'a> ExprParser<'a> {
                         };
                         self.expect(&Tok::LParen)?;
                         let mut params: Vec<(String, Option<Arc<[Tok]>>)> = Vec::new();
+                        let mut has_varargs = false;
                         if !self.eat(&Tok::RParen) {
                             loop {
-                                if let Some(Tok::Ident(p)) = self.peek().cloned() {
+                                if self.eat(&Tok::Ellipsis) {
+                                    has_varargs = true;
+                                    break;
+                                } else if let Some(Tok::Ident(p)) = self.peek().cloned() {
                                     self.pos += 1;
                                     let default_toks = if self.eat(&Tok::Assign) {
                                         let start = self.pos;
@@ -1008,7 +1036,10 @@ impl<'a> ExprParser<'a> {
                                     };
                                     params.push((p, default_toks));
                                 } else {
-                                    self.pos += 1;
+                                    return Err(VmError::runtime(format!(
+                                        "eval: expected parameter name or '...', got {:?}",
+                                        self.peek()
+                                    )));
                                 }
                                 if !self.eat(&Tok::Comma) {
                                     break;
@@ -1035,6 +1066,7 @@ impl<'a> ExprParser<'a> {
                         let body_toks: Arc<[Tok]> = Arc::from(&self.tokens[body_start..self.pos]);
                         self.expect(&Tok::RBrace)?;
 
+                        // Captured locals are cloned once per closure invocation to isolate per-call scope.
                         let captured_locals = self.locals.clone();
                         let nc = NativeClosure::new(
                             fn_name.as_str(),
@@ -1056,6 +1088,18 @@ impl<'a> ExprParser<'a> {
                                         Value::Null
                                     };
                                     locals.insert(pname.clone(), v);
+                                }
+                                if has_varargs {
+                                    let var_start = params.len();
+                                    let var_len = call_args.len().saturating_sub(var_start);
+                                    let mut vargv = Vec::with_capacity(var_len);
+                                    for idx in var_start..call_args.len() {
+                                        vargv.push(call_args.get_or_null(vm, idx).clone());
+                                    }
+                                    locals.insert(
+                                        String::from("vargv"),
+                                        Value::Array(Rc::new(RefCell::new(vargv))),
+                                    );
                                 }
                                 eval_tokens(vm, &body_toks, Some(call_env), locals, true)
                             }),

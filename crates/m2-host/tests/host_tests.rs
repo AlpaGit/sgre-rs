@@ -298,6 +298,72 @@ fn eval_handles_config_init_steamos_ternary() {
 }
 
 #[test]
+fn eval_handles_varargs_and_this_slot_assignment() {
+    let mut host = new_test_host(false);
+    let env_tbl = m2_squirrel::Table::new_ref();
+    env_tbl
+        .borrow_mut()
+        .new_slot(
+            m2_squirrel::Value::string("languageId"),
+            m2_squirrel::Value::Int(0),
+        )
+        .unwrap();
+    let env = m2_squirrel::Value::Table(env_tbl.clone());
+
+    let fn1 = eval_squirrel_expr(
+        host.vm_mut(),
+        r#"/* config.psb style */ function(...) { languageId = vargv.len(); return vargv[1]; }"#,
+        Some(env.clone()),
+    )
+    .expect("eval varargs fn");
+    let ret1 = host
+        .vm_mut()
+        .call_value(
+            &fn1,
+            env.clone(),
+            &[m2_squirrel::Value::Int(10), m2_squirrel::Value::Int(20)],
+        )
+        .expect("call varargs fn");
+    assert_eq!(ret1.as_int(), Some(20));
+    assert_eq!(
+        env_tbl
+            .borrow()
+            .raw_get_str("languageId")
+            .and_then(|v| v.as_int()),
+        Some(2),
+        "unqualified assignment inside eval closure must update existing `this` slot"
+    );
+
+    let fn2 = eval_squirrel_expr(
+        host.vm_mut(),
+        r#"function(m, ...) { if (m == "show") { languageId = 42 + vargv.len(); } return languageId; }"#,
+        Some(env.clone()),
+    )
+    .expect("eval mixed param + varargs fn");
+    let ret2 = host
+        .vm_mut()
+        .call_value(
+            &fn2,
+            env,
+            &[
+                m2_squirrel::Value::string("show"),
+                m2_squirrel::Value::Int(1),
+                m2_squirrel::Value::Int(2),
+                m2_squirrel::Value::Int(3),
+            ],
+        )
+        .expect("call mixed varargs fn");
+    assert_eq!(ret2.as_int(), Some(45));
+    assert_eq!(
+        env_tbl
+            .borrow()
+            .raw_get_str("languageId")
+            .and_then(|v| v.as_int()),
+        Some(45)
+    );
+}
+
+#[test]
 fn psb_object_value_navigation_exist_nexti_and_convert() {
     let psb_bytes = build_minimal_psb_v3();
     let mut provider = MemoryArchiveProvider::new();
@@ -1786,5 +1852,116 @@ mod sgre_real {
             "hovering config button must highlight it (select={cfg_sel}, overrides={:?})",
             topmenu.child_overrides
         );
+        drop(sc);
+
+        // 5. Click CONFIG and verify `motion/config.psb` (`CONFIG1`) actually opens without errors.
+        host.step(FrameInput {
+            mouse_x: cfg_vx,
+            mouse_y: cfg_vy,
+            mouse_buttons: 1,
+            ..FrameInput::default()
+        })
+        .expect("click config down");
+        host.step(FrameInput {
+            mouse_x: cfg_vx,
+            mouse_y: cfg_vy,
+            mouse_buttons: 0,
+            ..FrameInput::default()
+        })
+        .expect("click config up");
+        for _ in 0..240 {
+            host.step(FrameInput {
+                mouse_x: cfg_vx,
+                mouse_y: cfg_vy,
+                ..FrameInput::default()
+            })
+            .expect("step after config click");
+        }
+        assert!(
+            !host
+                .print_log()
+                .iter()
+                .any(|l| l.contains("failed to open menu:motion/config.psb")),
+            "opening CONFIG must not fail to open motion/config.psb"
+        );
+        {
+            let sc2 = host.scene().borrow();
+            let has_config = sc2.motions.values().any(|m| {
+                m.visible
+                    && m.resource_path == "motion/config.psb"
+                    && m.chara == "CONFIG1"
+                    && m.motion == "normal"
+            });
+            assert!(
+                has_config,
+                "clicking CONFIG must open visible motion/config.psb (CONFIG1::normal)"
+            );
+        }
+
+        // 6. Press Escape (`key::B`) and verify CONFIG closes cleanly back to `topmenu`.
+        for f in 0..180 {
+            let keys = if f == 0 { m2_host::key::B } else { 0 };
+            host.step(FrameInput {
+                keys,
+                ..FrameInput::default()
+            })
+            .expect("step after Escape from config");
+        }
+        {
+            let sc3 = host.scene().borrow();
+            let config_still_open = sc3
+                .motions
+                .values()
+                .any(|m| m.visible && m.resource_path == "motion/config.psb");
+            assert!(
+                !config_still_open,
+                "pressing Escape must close motion/config.psb and return to topmenu"
+            );
+        }
+
+        // 7. Hover and click NEW GAME and verify `resg00_01.ks` loads `movie/prologue01_en.webm`
+        //    bound to a visible `LayerRawTex`.
+        for _ in 0..6 {
+            host.step(FrameInput {
+                mouse_x: ng_vx,
+                mouse_y: ng_vy,
+                ..FrameInput::default()
+            })
+            .expect("hover newgame");
+        }
+        host.step(FrameInput {
+            mouse_x: ng_vx,
+            mouse_y: ng_vy,
+            mouse_buttons: 1,
+            ..FrameInput::default()
+        })
+        .expect("click newgame down");
+        host.step(FrameInput {
+            mouse_x: ng_vx,
+            mouse_y: ng_vy,
+            mouse_buttons: 0,
+            ..FrameInput::default()
+        })
+        .expect("click newgame up");
+        for _ in 0..240 {
+            host.step(FrameInput::default())
+                .expect("step after newgame click");
+        }
+        {
+            let sc4 = host.scene().borrow();
+            let prologue_mv = sc4
+                .movies
+                .values()
+                .find(|mv| mv.playing && mv.path.contains("prologue01"))
+                .expect("clicking NEW GAME must start playing movie/prologue01*.webm");
+            assert!(
+                sc4.layers.values().any(|l| {
+                    l.visible
+                        && l.kind == m2_host::LayerKind::LayerRawTex
+                        && l.movie_id == Some(prologue_mv.id)
+                }),
+                "prologue01 movie must be bound to a visible LayerRawTex"
+            );
+        }
     }
 }

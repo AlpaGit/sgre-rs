@@ -897,6 +897,27 @@ fn generators_yield_resume_and_foreach_postforeach() {
     ));
     assert_eq!(g_ref.borrow().state, GeneratorState::Dead);
     assert!(vm.resume_generator(&g_ref, Value::Null).is_err());
+
+    // Test 4: `OP_YIELD` with `arg0 = 1` (standard `yield expr;` flag in Squirrel 2.2.4) must NOT
+    // clobber `r1` when resumed (regression for `config.nut:drawLoop` holding a child generator in r1).
+    let mut gen_preserve = ProtoBuilder::new("gen_preserve").generator().stack(4);
+    gen_preserve.emit(Opcode::LoadInt, 1, 777, 0, 0);
+    gen_preserve.emit(Opcode::LoadBool, 2, 1, 0, 0);
+    // arg0 = 1 (has_value flag), arg1 = 2 (yield r2). Must keep r1 == 777 intact across resume!
+    gen_preserve.emit(Opcode::Yield, 1, 2, 0, 0);
+    gen_preserve.emit(Opcode::Return, 1, 1, 0, 0);
+    let g2_val = vm
+        .run_proto(gen_preserve.build())
+        .expect("create gen_preserve");
+    let g2_ref = g2_val.as_generator().expect("generator").clone();
+    assert!(matches!(
+        vm.resume_generator(&g2_ref, Value::Null).unwrap(),
+        GeneratorStep::Yielded(Value::Bool(true))
+    ));
+    assert!(matches!(
+        vm.resume_generator(&g2_ref, Value::Null).unwrap(),
+        GeneratorStep::Returned(Value::Int(777))
+    ));
 }
 
 #[test]

@@ -943,8 +943,6 @@ pub struct SqGenerator {
     pub vargs: Vec<Value>,
     pub pc: usize,
     pub traps: Vec<SavedTrap>,
-    /// Register in the generator's own frame that receives a resume value if `yield` produced one.
-    pub yield_target: Option<u8>,
     pub started: bool,
 }
 
@@ -958,7 +956,6 @@ impl SqGenerator {
             vargs,
             pc: 0,
             traps: Vec::new(),
-            yield_target: None,
             started: false,
         }))
     }

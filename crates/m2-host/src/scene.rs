@@ -909,8 +909,8 @@ impl SceneGraph {
                 if was_playing {
                     emit_finished = Some(movie.path.clone());
                 }
-            } else {
-                movie.playing = playing;
+            } else if playing {
+                movie.playing = true;
             }
         }
         if let Some(path) = emit_finished {

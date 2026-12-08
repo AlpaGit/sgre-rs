@@ -1425,7 +1425,11 @@ impl Vm {
         resume_val: Option<Value>,
     ) -> Result<(), VmError> {
         self.check_call_depth()?;
-        let (closure, saved_stack, vargs, pc, saved_traps, yield_target, started) = {
+        // Verified against `SQGenerator::Resume` (`sub_14024f710`): Squirrel 2.2.4 `resume`
+        // restores the generator's saved stack and traps without overwriting any register
+        // (`_OP_YIELD` `arg0` is only a `has_value` flag, never a resume target register).
+        let _ = resume_val;
+        let (closure, saved_stack, vargs, pc, saved_traps) = {
             let mut g = generator.borrow_mut();
             match g.state {
                 GeneratorState::Dead => return Err(VmError::runtime("resuming dead generator")),
@@ -1435,7 +1439,6 @@ impl Vm {
                 GeneratorState::Suspended => {}
             }
             g.state = GeneratorState::Running;
-            let started = g.started;
             g.started = true;
             (
                 Rc::clone(&g.closure),
@@ -1443,8 +1446,6 @@ impl Vm {
                 std::mem::take(&mut g.vargs),
                 g.pc,
                 std::mem::take(&mut g.traps),
-                g.yield_target.take(),
-                started,
             )
         };
 
@@ -1457,14 +1458,6 @@ impl Vm {
         self.ensure_stack(top)?;
         for (i, val) in saved_stack.into_iter().enumerate() {
             self.stack[base + i] = val;
-        }
-        if started {
-            if let (Some(reg), Some(val)) = (yield_target, resume_val) {
-                let slot = base + usize::from(reg);
-                if slot < top {
-                    self.stack[slot] = val;
-                }
-            }
         }
 
         let frame_index = self.frames.len();
@@ -2374,11 +2367,6 @@ impl Vm {
                     g.stack = self.stack[frame.base..frame.top].to_vec();
                     g.vargs = frame.vargs;
                     g.traps = saved_traps;
-                    g.yield_target = if ins.arg0 == NO_TARGET {
-                        None
-                    } else {
-                        Some(ins.arg0)
-                    };
                 }
 
                 if frame.is_root {

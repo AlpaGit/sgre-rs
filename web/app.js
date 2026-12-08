@@ -125,6 +125,7 @@ const state = {
 
   // Video state: movieId -> { video, path, objectUrl, canvas, ctx, lastTime, finishedSent, baseVolume }
   activeMovies: new Map(),
+  videoPool: [],
   videoRafId: null,
 
   // Gamepad polling
@@ -537,15 +538,89 @@ function handleWorkerMessage(ev) {
 // WebAudio (AudioWorkletNode direct port + ScriptProcessorNode fallback)
 // ============================================================================
 
+function primeMediaElementsFromGesture() {
+  // Create/resume AudioContext synchronously inside the user click gesture before any `await`,
+  // so strict browsers (Brave, Safari) never drop user-activation for audio or `<video>`.
+  if (!state.audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      try {
+        state.audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: "interactive" });
+      } catch (_) {}
+    }
+  }
+  if (state.audioCtx && state.audioCtx.state === "suspended") {
+    state.audioCtx.resume().catch(() => {});
+  }
+  // Pre-allocate a small pool of gesture-unlocked `<video>` elements reused across movies.
+  while (state.videoPool.length < 2) {
+    const v = document.createElement("video");
+    v.playsInline = true;
+    v.preload = "auto";
+    v.muted = state.muted;
+    el.videoSink.appendChild(v);
+    try {
+      v.load();
+    } catch (_) {}
+    state.videoPool.push(v);
+  }
+}
+
+function acquireVideoElement() {
+  while (state.videoPool.length > 0) {
+    const v = state.videoPool.pop();
+    if (v && v.isConnected) {
+      return v;
+    }
+  }
+  const v = document.createElement("video");
+  v.playsInline = true;
+  v.preload = "auto";
+  el.videoSink.appendChild(v);
+  return v;
+}
+
+function releaseVideoElement(video) {
+  try {
+    video.onended = null;
+    video.pause();
+    video.removeAttribute("src");
+    video.removeAttribute("crossorigin");
+    video.load();
+  } catch (_) {}
+  if (state.videoPool.length < 2 && video.isConnected) {
+    state.videoPool.push(video);
+  } else {
+    try {
+      video.remove();
+    } catch (_) {}
+  }
+}
+
 async function initWebAudio() {
-  closeWebAudio();
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) {
-    return 48000;
+  // Tear down any previous audio nodes while preserving the gesture-primed AudioContext.
+  if (state.workletNode) {
+    try {
+      state.workletNode.disconnect();
+    } catch (_) {}
+    state.workletNode = null;
+  }
+  if (state.scriptNode) {
+    try {
+      state.scriptNode.disconnect();
+    } catch (_) {}
+    state.scriptNode = null;
   }
 
-  const audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: "interactive" });
-  state.audioCtx = audioCtx;
+  let audioCtx = state.audioCtx;
+  if (!audioCtx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      return 48000;
+    }
+    audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: "interactive" });
+    state.audioCtx = audioCtx;
+  }
   if (audioCtx.state === "suspended") {
     try {
       await audioCtx.resume();
@@ -688,14 +763,13 @@ async function handleMovieDirective(dir) {
   if (dir.op === "start") {
     stopMovie(dir.id);
 
-    const video = document.createElement("video");
+    const video = acquireVideoElement();
     video.playsInline = true;
     video.preload = "auto";
     video.loop = Boolean(dir.loop);
     const baseVolume = typeof dir.volume === "number" ? dir.volume : 1.0;
     video.volume = state.muted ? 0 : Math.max(0, Math.min(1, baseVolume * state.volume));
     video.muted = state.muted;
-    el.videoSink.appendChild(video);
 
     const entry = {
       id: dir.id,
@@ -708,12 +782,13 @@ async function handleMovieDirective(dir) {
       finishedSent: false,
       baseVolume,
       aborted: false,
+      starting: true,
       autoplayMuted: false,
       userPaused: false,
     };
     state.activeMovies.set(dir.id, entry);
 
-    video.addEventListener("ended", () => {
+    video.onended = () => {
       if (entry.aborted || video.loop) return;
       entry.finishedSent = true;
       const durMs = Number.isFinite(video.duration) ? video.duration * 1000 : 0;
@@ -727,7 +802,7 @@ async function handleMovieDirective(dir) {
           finished: true,
         });
       }
-    });
+    };
 
     try {
       let srcUrl = null;
@@ -809,8 +884,11 @@ async function handleMovieDirective(dir) {
         } else {
           throw playErr;
         }
+      } finally {
+        entry.starting = false;
       }
     } catch (err) {
+      entry.starting = false;
       console.warn(`[sgre-web] movie playback fallback finish for '${dir.path}':`, err);
       if (!entry.aborted && state.worker) {
         state.worker.postMessage({
@@ -832,12 +910,7 @@ function stopMovie(id) {
   if (!entry) return;
   entry.aborted = true;
   state.activeMovies.delete(id);
-  try {
-    entry.video.pause();
-    entry.video.removeAttribute("src");
-    entry.video.load();
-    entry.video.remove();
-  } catch (_) {}
+  releaseVideoElement(entry.video);
   if (entry.objectUrl) {
     URL.revokeObjectURL(entry.objectUrl);
   }
@@ -863,7 +936,9 @@ function startVideoLoop() {
       const curMs = v.currentTime * 1000;
       const durMs = Number.isFinite(v.duration) ? v.duration * 1000 : 0;
       const finished = !v.loop && (v.ended || entry.finishedSent);
-      const playing = !v.paused && !finished;
+      // Never report `playing: false` while startup/buffering is in progress so MovieTracker
+      // does not prematurely abort the `<video>` before `play()` resolves.
+      const playing = !finished && (entry.starting || !entry.userPaused);
 
       if (Math.abs(v.currentTime - entry.lastTime) > 0.001) {
         entry.lastTime = v.currentTime;
@@ -1353,7 +1428,9 @@ async function launchGame(mode) {
   el.localPlayBtn.disabled = true;
 
   try {
-    // Unlock AudioContext synchronously inside user click gesture!
+    // Unlock AudioContext and pre-allocate `<video>` elements synchronously inside the user
+    // click gesture before any `await` so Brave/Safari allow unmuted video & audio playback.
+    primeMediaElementsFromGesture();
     setStatus("Initialisation WebAudio 48 kHz...", 10);
     const sampleRate = await initWebAudio();
 
@@ -1506,6 +1583,7 @@ function attachCanvasInputListeners(canvas) {
     (e) => {
       if (!state.running) return;
       e.preventDefault();
+      unlockMediaAudio();
       if (e.touches.length > touchStartCount) {
         touchStartCount = e.touches.length;
       }
