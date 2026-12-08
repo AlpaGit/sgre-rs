@@ -8,7 +8,10 @@ use std::rc::Rc;
 
 use crate::bytecode::SqString;
 use crate::error::VmError;
-use crate::object::{GeneratorState, NativeArgs, NativeClosure, SqClass, Table, TableRef};
+use crate::object::{
+    ClassRef, GeneratorState, NativeArgs, NativeClassBuilder, NativeClosure, SqClass, Table,
+    TableRef,
+};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -105,6 +108,26 @@ pub fn register_stdlib(root: &TableRef) {
         vm.emit_print(&text);
         Ok(Value::Null)
     });
+    reg(&mut t, "errprint", |vm, args| {
+        let val = args.get_or_null(vm, 0).clone();
+        let text = vm.value_to_string(&val)?;
+        vm.emit_print(&text);
+        Ok(Value::Null)
+    });
+    reg(&mut t, "setexceptionclass", |vm, args| {
+        let cls = args.get_or_null(vm, 0).clone();
+        vm.set_exception_class(if matches!(cls, Value::Null) {
+            None
+        } else {
+            Some(cls)
+        });
+        Ok(Value::Null)
+    });
+    reg(&mut t, "suspend", |vm, args| {
+        let val = args.get_or_null(vm, 0).clone();
+        vm.suspend(val)?;
+        Ok(Value::Null)
+    });
     reg(&mut t, "type", |vm, args| {
         let val = args.get_or_null(vm, 0).clone();
         vm.value_typeof(&val)
@@ -197,7 +220,41 @@ pub fn register_stdlib(root: &TableRef) {
     t.insert_str("PI", Value::Float(std::f32::consts::PI));
     t.insert_str("RAND_MAX", Value::Int(0x7FFF));
     reg(&mut t, "abs", |vm, args| {
+        let v = args.get_or_null(vm, 0);
+        if let Value::Float(f) = *v {
+            Ok(Value::Float(f.abs()))
+        } else {
+            Ok(Value::Int(args.int(vm, 0)?.wrapping_abs()))
+        }
+    });
+    reg(&mut t, "iabs", |vm, args| {
         Ok(Value::Int(args.int(vm, 0)?.wrapping_abs()))
+    });
+    reg(&mut t, "min", |vm, args| {
+        if args.is_empty() {
+            return Ok(Value::Null);
+        }
+        let mut best = args.get_or_null(vm, 0).clone();
+        for i in 1..args.len() {
+            let cand = args.get_or_null(vm, i).clone();
+            if vm.compare_values(&cand, &best)? < 0 {
+                best = cand;
+            }
+        }
+        Ok(best)
+    });
+    reg(&mut t, "max", |vm, args| {
+        if args.is_empty() {
+            return Ok(Value::Null);
+        }
+        let mut best = args.get_or_null(vm, 0).clone();
+        for i in 1..args.len() {
+            let cand = args.get_or_null(vm, i).clone();
+            if vm.compare_values(&cand, &best)? > 0 {
+                best = cand;
+            }
+        }
+        Ok(best)
     });
     reg(&mut t, "fabs", |vm, args| {
         Ok(Value::Float(args.float(vm, 0)?.abs()))
@@ -259,6 +316,34 @@ pub fn register_stdlib(root: &TableRef) {
         Ok(Value::Null)
     });
     reg(&mut t, "rand", |vm, _| Ok(Value::Int(vm.next_rand())));
+    t.insert_str("regexp", Value::Class(build_regexp_class()));
+}
+
+fn default_tonumber(vm: &mut Vm, args: NativeArgs) -> Result<Value, VmError> {
+    match args.this(vm) {
+        Value::Bool(b) => Ok(Value::Int(i32::from(*b))),
+        Value::Int(i) => Ok(Value::Int(*i)),
+        Value::Float(f) => Ok(Value::Float(*f)),
+        Value::String(s) => {
+            let trimmed = s.as_str().trim();
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                if let Ok(v) = i64::from_str_radix(hex, 16) {
+                    return Ok(Value::Int(v as i32));
+                }
+            }
+            if let Ok(v) = trimmed.parse::<i32>() {
+                return Ok(Value::Int(v));
+            }
+            if let Ok(v) = trimmed.parse::<f32>() {
+                return Ok(Value::Float(v));
+            }
+            Ok(Value::Int(0))
+        }
+        _ => Ok(Value::Int(0)),
+    }
 }
 
 fn default_weakref(vm: &mut Vm, args: NativeArgs) -> Result<Value, VmError> {
@@ -422,8 +507,61 @@ fn build_table_delegate() -> TableRef {
         }
         Ok(Value::Table(out))
     });
+    reg(&mut t, "find", |vm, args| {
+        let target = args
+            .this(vm)
+            .as_table()
+            .ok_or_else(|| VmError::runtime("table.find requires a table"))?;
+        let needle = args.get_or_null(vm, 0);
+        for (k, v) in target.borrow().iter() {
+            if v.real_val().sq_eq(needle) {
+                return Ok(k.clone());
+            }
+        }
+        Ok(Value::Null)
+    });
+    reg(&mut t, "findall", |vm, args| {
+        let target = args
+            .this(vm)
+            .as_table()
+            .ok_or_else(|| VmError::runtime("table.findall requires a table"))?;
+        let needle = args.get_or_null(vm, 0);
+        let matches: Vec<Value> = target
+            .borrow()
+            .iter()
+            .filter(|(_, v)| v.real_val().sq_eq(needle))
+            .map(|(k, _)| k.clone())
+            .collect();
+        Ok(Value::Array(Rc::new(RefCell::new(matches))))
+    });
+    reg(&mut t, "includes", |vm, args| {
+        let target = args
+            .this(vm)
+            .as_table()
+            .ok_or_else(|| VmError::runtime("table.includes requires a table"))?;
+        let needle = args.get_or_null(vm, 0);
+        let found = target
+            .borrow()
+            .iter()
+            .any(|(_, v)| v.real_val().sq_eq(needle));
+        Ok(Value::Bool(found))
+    });
+    reg(&mut t, "includeCount", |vm, args| {
+        let target = args
+            .this(vm)
+            .as_table()
+            .ok_or_else(|| VmError::runtime("table.includeCount requires a table"))?;
+        let needle = args.get_or_null(vm, 0);
+        let count = target
+            .borrow()
+            .iter()
+            .filter(|(_, v)| v.real_val().sq_eq(needle))
+            .count();
+        Ok(Value::Int(count as i32))
+    });
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -712,8 +850,122 @@ fn build_array_delegate() -> TableRef {
         }
         Ok(Value::Null)
     });
+    reg(&mut t, "erase", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.erase requires an array"))?
+            .clone();
+        let idx = args.int(vm, 0)?;
+        let mut guard = arr.borrow_mut();
+        if idx < 0 || idx as usize >= guard.len() {
+            return Err(VmError::runtime("array.erase index out of bounds"));
+        }
+        Ok(guard.remove(idx as usize))
+    });
+    reg(&mut t, "removeValue", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.removeValue requires an array"))?
+            .clone();
+        let needle = args.get_or_null(vm, 0).clone();
+        let remove_all = args.len() >= 2 && args.bool(vm, 1);
+        let mut guard = arr.borrow_mut();
+        if remove_all {
+            let before = guard.len();
+            guard.retain(|v| !v.real_val().sq_eq(&needle));
+            Ok(Value::Int((before - guard.len()) as i32))
+        } else if let Some(pos) = guard.iter().position(|v| v.real_val().sq_eq(&needle)) {
+            guard.remove(pos);
+            Ok(Value::Int(1))
+        } else {
+            Ok(Value::Int(0))
+        }
+    });
+    reg(&mut t, "splice", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.splice requires an array"))?
+            .clone();
+        let len = arr.borrow().len() as i32;
+        let start = if !args.is_empty() {
+            resolve_slice_index(args.int(vm, 0)?, len).clamp(0, len) as usize
+        } else {
+            0
+        };
+        let count = if args.len() >= 2 {
+            args.int(vm, 1)?.max(0) as usize
+        } else {
+            (len as usize).saturating_sub(start)
+        };
+        let end = (start + count).min(len as usize);
+        let mut guard = arr.borrow_mut();
+        let removed: Vec<Value> = guard.drain(start..end).collect();
+        Ok(Value::Array(Rc::new(RefCell::new(removed))))
+    });
+    reg(&mut t, "join", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.join requires an array"))?
+            .clone();
+        let sep = if !args.is_empty() {
+            args.str(vm, 0)?.to_owned()
+        } else {
+            String::new()
+        };
+        let items: Vec<Value> = arr.borrow().clone();
+        let mut out = String::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push_str(&sep);
+            }
+            out.push_str(&vm.value_to_string(item)?);
+        }
+        Ok(Value::String(SqString::from_string(out)))
+    });
+    reg(&mut t, "findall", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.findall requires an array"))?;
+        let needle = args.get_or_null(vm, 0);
+        let out: Vec<Value> = arr
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.real_val().sq_eq(needle))
+            .map(|(i, _)| Value::Int(i as i32))
+            .collect();
+        Ok(Value::Array(Rc::new(RefCell::new(out))))
+    });
+    reg(&mut t, "includes", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.includes requires an array"))?;
+        let needle = args.get_or_null(vm, 0);
+        let found = arr.borrow().iter().any(|v| v.real_val().sq_eq(needle));
+        Ok(Value::Bool(found))
+    });
+    reg(&mut t, "includeCount", |vm, args| {
+        let arr = args
+            .this(vm)
+            .as_array()
+            .ok_or_else(|| VmError::runtime("array.includeCount requires an array"))?;
+        let needle = args.get_or_null(vm, 0);
+        let count = arr
+            .borrow()
+            .iter()
+            .filter(|v| v.real_val().sq_eq(needle))
+            .count();
+        Ok(Value::Int(count as i32))
+    });
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -822,6 +1074,163 @@ fn build_string_delegate() -> TableRef {
             .ok_or_else(|| VmError::runtime("string.toupper requires a string"))?;
         Ok(Value::String(SqString::from_string(s.to_ascii_uppercase())))
     });
+    reg(&mut t, "rfind", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.rfind requires a string"))?;
+        let needle = args.str(vm, 0)?;
+        let limit = if args.len() >= 2 {
+            let raw = args.int(vm, 1)?;
+            let idx = resolve_slice_index(raw, s.len() as i32);
+            if idx < 0 {
+                return Ok(Value::Null);
+            }
+            (idx as usize).min(s.len())
+        } else {
+            s.len()
+        };
+        let needle_bytes = needle.as_bytes();
+        if needle_bytes.is_empty() {
+            return Ok(Value::Int(limit as i32));
+        }
+        let hay = &s.as_bytes()[..limit];
+        if let Some(pos) = hay
+            .windows(needle_bytes.len())
+            .rposition(|w| w == needle_bytes)
+        {
+            Ok(Value::Int(pos as i32))
+        } else {
+            Ok(Value::Null)
+        }
+    });
+    reg(&mut t, "substr", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.substr requires a string"))?;
+        let len = s.len() as i32;
+        let start = if !args.is_empty() {
+            resolve_slice_index(args.int(vm, 0)?, len)
+        } else {
+            0
+        };
+        if start < 0 || start > len {
+            return Err(VmError::runtime("slice out of range"));
+        }
+        let start_u = start as usize;
+        let end_u = if args.len() >= 2 {
+            let count = args.int(vm, 1)?;
+            if count <= 0 {
+                start_u
+            } else {
+                start_u.saturating_add(count as usize).min(s.len())
+            }
+        } else {
+            s.len()
+        };
+        let text = String::from_utf8_lossy(&s.as_bytes()[start_u..end_u]).into_owned();
+        Ok(Value::String(SqString::from_string(text)))
+    });
+    reg(&mut t, "charAt", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.charAt requires a string"))?;
+        let len = s.len() as i32;
+        let idx = if !args.is_empty() {
+            resolve_slice_index(args.int(vm, 0)?, len)
+        } else {
+            0
+        };
+        if idx < 0 || idx >= len {
+            return Err(VmError::runtime("slice out of range"));
+        }
+        let b = &s.as_bytes()[idx as usize..idx as usize + 1];
+        let text = String::from_utf8_lossy(b).into_owned();
+        Ok(Value::String(SqString::from_string(text)))
+    });
+    reg(&mut t, "replace", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.replace requires a string"))?
+            .to_owned();
+        let from = args.str(vm, 0)?.to_owned();
+        let to = args.str(vm, 1)?.to_owned();
+        if from.is_empty() {
+            return Ok(Value::String(SqString::from_string(s)));
+        }
+        Ok(Value::String(SqString::from_string(s.replace(&from, &to))))
+    });
+    reg(&mut t, "split", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.split requires a string"))?
+            .to_owned();
+        let sep = args.str(vm, 0)?.to_owned();
+        let parts: Vec<Value> = if sep.is_empty() {
+            vec![Value::String(SqString::from_string(s))]
+        } else {
+            s.split(&sep).map(Value::string).collect()
+        };
+        Ok(Value::Array(Rc::new(RefCell::new(parts))))
+    });
+    reg(&mut t, "mbnext", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.mbnext requires a string"))?;
+        let pos = if !args.is_empty() {
+            args.int(vm, 0)?.max(0) as usize
+        } else {
+            0
+        };
+        if pos >= s.len() {
+            return Ok(Value::Int(0));
+        }
+        let b = s.as_bytes()[pos];
+        let step = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            1
+        };
+        Ok(Value::Int(step.min(s.len() - pos) as i32))
+    });
+    reg(&mut t, "mblen", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.mblen requires a string"))?;
+        Ok(Value::Int(s.chars().count() as i32))
+    });
+    reg(&mut t, "mbsubstr", |vm, args| {
+        let s = args
+            .this(vm)
+            .as_str()
+            .ok_or_else(|| VmError::runtime("string.mbsubstr requires a string"))?;
+        let char_count = s.chars().count() as i32;
+        let start = if !args.is_empty() {
+            resolve_slice_index(args.int(vm, 0)?, char_count).clamp(0, char_count) as usize
+        } else {
+            0
+        };
+        let text: String = if args.len() >= 2 {
+            let cnt = args.int(vm, 1)?.max(0) as usize;
+            s.chars().skip(start).take(cnt).collect()
+        } else {
+            s.chars().skip(start).collect()
+        };
+        Ok(Value::String(SqString::from_string(text)))
+    });
+    reg(&mut t, "tonumber", default_tonumber);
     reg(&mut t, "weakref", default_weakref);
     drop(t);
     tbl
@@ -845,6 +1254,7 @@ fn build_number_delegate() -> TableRef {
         Ok(Value::Float(v))
     });
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     reg(&mut t, "tochar", |vm, args| {
         let v = args
             .this(vm)
@@ -870,7 +1280,8 @@ fn build_closure_delegate() -> TableRef {
         }
         let target_this = args.get_or_null(vm, 0).clone();
         let all = args.to_vec(vm);
-        vm.call_value(&callee, target_this, &all[1..])
+        vm.defer_call(callee, target_this, all[1..].to_vec());
+        Ok(Value::Null)
     };
     reg(&mut t, "call", call_impl);
     reg(&mut t, "pcall", call_impl);
@@ -887,7 +1298,9 @@ fn build_closure_delegate() -> TableRef {
                 "closure.acall array must contain at least 'this'",
             ));
         }
-        vm.call_value(&callee, items[0].real_val(), &items[1..])
+        let rest: Vec<Value> = items[1..].iter().map(Value::real_val).collect();
+        vm.defer_call(callee, items[0].real_val(), rest);
+        Ok(Value::Null)
     };
     reg(&mut t, "acall", acall_impl);
     reg(&mut t, "pacall", acall_impl);
@@ -950,6 +1363,7 @@ fn build_closure_delegate() -> TableRef {
     });
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -971,6 +1385,7 @@ fn build_generator_delegate() -> TableRef {
     });
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -1021,6 +1436,7 @@ fn build_class_delegate() -> TableRef {
     reg(&mut t, "rawset", rawset_impl);
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -1040,6 +1456,7 @@ fn build_instance_delegate() -> TableRef {
     reg(&mut t, "rawset", rawset_impl);
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -1053,6 +1470,7 @@ fn build_weakref_delegate() -> TableRef {
     });
     reg(&mut t, "weakref", default_weakref);
     reg(&mut t, "tostring", default_tostring);
+    reg(&mut t, "tonumber", default_tonumber);
     drop(t);
     tbl
 }
@@ -1337,4 +1755,516 @@ fn format_padded(
         s.push_str(body);
     }
     s
+}
+
+// ============================================================================
+// Pure-Rust Squirrel 2.2.4 `regexp` (`SQStdREX`, `0x140969f00`)
+// ============================================================================
+
+#[derive(Clone)]
+enum RexNode {
+    Any,
+    Lit(u8),
+    Class {
+        negated: bool,
+        ranges: Vec<(u8, u8)>,
+    },
+    AnchorStart,
+    AnchorEnd,
+    Seq(Vec<RexNode>),
+    Alt(Vec<RexNode>),
+    Repeat {
+        node: Box<RexNode>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+    Group {
+        id: usize,
+        inner: Box<RexNode>,
+    },
+}
+
+struct CompiledRegexp {
+    root: RexNode,
+    group_count: usize,
+}
+
+impl CompiledRegexp {
+    fn compile(pattern: &str) -> Result<Self, VmError> {
+        let mut p = RexParser {
+            bytes: pattern.as_bytes(),
+            pos: 0,
+            groups: 1,
+        };
+        let node = p.parse_alt()?;
+        if p.pos != p.bytes.len() {
+            return Err(VmError::runtime("regexp: unexpected trailing ')'"));
+        }
+        Ok(Self {
+            root: node,
+            group_count: p.groups,
+        })
+    }
+
+    fn search(&self, text: &[u8], start: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        let mut pos = start;
+        while pos <= text.len() {
+            let mut caps = vec![None; self.group_count];
+            if let Some(end) = self.match_from(text, pos, &mut caps) {
+                caps[0] = Some((pos, end));
+                return Some(caps);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    fn full_match(&self, text: &[u8]) -> bool {
+        let mut caps = vec![None; self.group_count];
+        matches!(self.match_from(text, 0, &mut caps), Some(end) if end == text.len())
+    }
+
+    fn match_from(
+        &self,
+        text: &[u8],
+        pos: usize,
+        caps: &mut [Option<(usize, usize)>],
+    ) -> Option<usize> {
+        eval_node(&self.root, text, pos, caps, &|end, _| Some(end))
+    }
+}
+
+struct RexParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    groups: usize,
+}
+
+impl<'a> RexParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn parse_alt(&mut self) -> Result<RexNode, VmError> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some(b'|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap_or(RexNode::Seq(Vec::new())))
+        } else {
+            Ok(RexNode::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<RexNode, VmError> {
+        let mut items = Vec::new();
+        while let Some(b) = self.peek() {
+            if b == b')' || b == b'|' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            items.push(self.parse_quantifier(atom));
+        }
+        if items.len() == 1 {
+            Ok(items.pop().unwrap_or(RexNode::Seq(Vec::new())))
+        } else {
+            Ok(RexNode::Seq(items))
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<RexNode, VmError> {
+        match self.next() {
+            Some(b'.') => Ok(RexNode::Any),
+            Some(b'^') => Ok(RexNode::AnchorStart),
+            Some(b'$') => Ok(RexNode::AnchorEnd),
+            Some(b'(') => {
+                let id = self.groups;
+                self.groups += 1;
+                let inner = self.parse_alt()?;
+                if self.next() != Some(b')') {
+                    return Err(VmError::runtime("regexp: unclosed '('"));
+                }
+                Ok(RexNode::Group {
+                    id,
+                    inner: Box::new(inner),
+                })
+            }
+            Some(b'[') => self.parse_class(),
+            Some(b'\\') => self.parse_escape(),
+            Some(b) => Ok(RexNode::Lit(b)),
+            None => Ok(RexNode::Seq(Vec::new())),
+        }
+    }
+
+    fn parse_quantifier(&mut self, atom: RexNode) -> RexNode {
+        let (min, max) = match self.peek() {
+            Some(b'*') => {
+                self.pos += 1;
+                (0, None)
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                (1, None)
+            }
+            Some(b'?') => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            _ => return atom,
+        };
+        let greedy = if self.peek() == Some(b'?') {
+            self.pos += 1;
+            false
+        } else {
+            true
+        };
+        RexNode::Repeat {
+            node: Box::new(atom),
+            min,
+            max,
+            greedy,
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<RexNode, VmError> {
+        let Some(c) = self.next() else {
+            return Err(VmError::runtime("regexp: trailing backslash"));
+        };
+        Ok(match c {
+            b'd' => RexNode::Class {
+                negated: false,
+                ranges: vec![(b'0', b'9')],
+            },
+            b'D' => RexNode::Class {
+                negated: true,
+                ranges: vec![(b'0', b'9')],
+            },
+            b'w' => RexNode::Class {
+                negated: false,
+                ranges: vec![(b'a', b'z'), (b'A', b'Z'), (b'0', b'9'), (b'_', b'_')],
+            },
+            b'W' => RexNode::Class {
+                negated: true,
+                ranges: vec![(b'a', b'z'), (b'A', b'Z'), (b'0', b'9'), (b'_', b'_')],
+            },
+            b's' => RexNode::Class {
+                negated: false,
+                ranges: vec![(b' ', b' '), (b'\t', b'\r')],
+            },
+            b'S' => RexNode::Class {
+                negated: true,
+                ranges: vec![(b' ', b' '), (b'\t', b'\r')],
+            },
+            b'a' => RexNode::Class {
+                negated: false,
+                ranges: vec![(b'a', b'z'), (b'A', b'Z')],
+            },
+            b'x' => RexNode::Class {
+                negated: false,
+                ranges: vec![(b'0', b'9'), (b'a', b'f'), (b'A', b'F')],
+            },
+            b'n' => RexNode::Lit(b'\n'),
+            b'r' => RexNode::Lit(b'\r'),
+            b't' => RexNode::Lit(b'\t'),
+            other => RexNode::Lit(other),
+        })
+    }
+
+    fn parse_class(&mut self) -> Result<RexNode, VmError> {
+        let negated = if self.peek() == Some(b'^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        while let Some(c) = self.next() {
+            if c == b']' && !ranges.is_empty() {
+                return Ok(RexNode::Class { negated, ranges });
+            }
+            if c == b'\\' {
+                match self.parse_escape()? {
+                    RexNode::Lit(ch) => ranges.push((ch, ch)),
+                    RexNode::Class {
+                        negated: false,
+                        ranges: r,
+                    } => ranges.extend(r),
+                    _ => {}
+                }
+                continue;
+            }
+            if self.peek() == Some(b'-') && self.bytes.get(self.pos + 1).is_some_and(|&n| n != b']')
+            {
+                self.pos += 1;
+                if let Some(end) = self.next() {
+                    ranges.push((c, end));
+                }
+            } else {
+                ranges.push((c, c));
+            }
+        }
+        Err(VmError::runtime("regexp: unclosed '['"))
+    }
+}
+
+type RexCap = Option<(usize, usize)>;
+type RexCont<'c> = &'c dyn Fn(usize, &mut [RexCap]) -> Option<usize>;
+
+fn eval_node(
+    node: &RexNode,
+    text: &[u8],
+    pos: usize,
+    caps: &mut [RexCap],
+    cont: RexCont<'_>,
+) -> Option<usize> {
+    match node {
+        RexNode::Any => {
+            if pos < text.len() {
+                cont(pos + 1, caps)
+            } else {
+                None
+            }
+        }
+        RexNode::Lit(b) => {
+            if text.get(pos) == Some(b) {
+                cont(pos + 1, caps)
+            } else {
+                None
+            }
+        }
+        RexNode::Class { negated, ranges } => {
+            let ch = *text.get(pos)?;
+            let matched = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+            if matched != *negated {
+                cont(pos + 1, caps)
+            } else {
+                None
+            }
+        }
+        RexNode::AnchorStart => {
+            if pos == 0 {
+                cont(pos, caps)
+            } else {
+                None
+            }
+        }
+        RexNode::AnchorEnd => {
+            if pos == text.len() {
+                cont(pos, caps)
+            } else {
+                None
+            }
+        }
+        RexNode::Seq(items) => eval_seq(items, text, pos, caps, cont),
+        RexNode::Alt(branches) => {
+            for branch in branches {
+                let saved = caps.to_vec();
+                if let Some(end) = eval_node(branch, text, pos, caps, cont) {
+                    return Some(end);
+                }
+                caps.copy_from_slice(&saved);
+            }
+            None
+        }
+        RexNode::Group { id, inner } => {
+            let group_id = *id;
+            let start = pos;
+            eval_node(inner, text, pos, caps, &|end, c| {
+                let prev = c[group_id];
+                c[group_id] = Some((start, end));
+                if let Some(res) = cont(end, c) {
+                    Some(res)
+                } else {
+                    c[group_id] = prev;
+                    None
+                }
+            })
+        }
+        RexNode::Repeat {
+            node: inner,
+            min,
+            max,
+            greedy,
+        } => eval_repeat(inner, *min, *max, *greedy, 0, text, pos, caps, cont),
+    }
+}
+
+fn eval_seq(
+    items: &[RexNode],
+    text: &[u8],
+    pos: usize,
+    caps: &mut [RexCap],
+    cont: RexCont<'_>,
+) -> Option<usize> {
+    let Some((first, rest)) = items.split_first() else {
+        return cont(pos, caps);
+    };
+    eval_node(first, text, pos, caps, &|next_pos, c| {
+        eval_seq(rest, text, next_pos, c, cont)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_repeat(
+    inner: &RexNode,
+    min: usize,
+    max: Option<usize>,
+    greedy: bool,
+    count: usize,
+    text: &[u8],
+    pos: usize,
+    caps: &mut [RexCap],
+    cont: RexCont<'_>,
+) -> Option<usize> {
+    let can_more = max.is_none_or(|m| count < m);
+    if !greedy && count >= min {
+        let saved = caps.to_vec();
+        if let Some(end) = cont(pos, caps) {
+            return Some(end);
+        }
+        caps.copy_from_slice(&saved);
+    }
+    if can_more {
+        let saved = caps.to_vec();
+        let res = eval_node(inner, text, pos, caps, &|next_pos, c| {
+            if next_pos == pos && count >= min {
+                return None;
+            }
+            eval_repeat(inner, min, max, greedy, count + 1, text, next_pos, c, cont)
+        });
+        if res.is_some() {
+            return res;
+        }
+        caps.copy_from_slice(&saved);
+    }
+    if greedy && count >= min {
+        return cont(pos, caps);
+    }
+    None
+}
+
+fn build_regexp_class() -> ClassRef {
+    NativeClassBuilder::new()
+        .userdata(|| Option::<CompiledRegexp>::None)
+        .method("constructor", |vm, args| {
+            let pattern = args.str(vm, 0)?.to_owned();
+            let compiled = CompiledRegexp::compile(&pattern)?;
+            let inst = args
+                .this(vm)
+                .as_instance()
+                .ok_or_else(|| VmError::runtime("regexp constructor requires instance"))?
+                .clone();
+            if let Some(slot) = inst.borrow_mut().userdata_mut::<Option<CompiledRegexp>>() {
+                *slot = Some(compiled);
+            }
+            Ok(Value::Null)
+        })
+        .method("search", |vm, args| {
+            let text = args.str(vm, 0)?.to_owned();
+            let start = if args.len() >= 2 {
+                args.int(vm, 1)?.max(0) as usize
+            } else {
+                0
+            };
+            let inst = args
+                .this(vm)
+                .as_instance()
+                .ok_or_else(|| VmError::runtime("regexp.search requires instance"))?
+                .clone();
+            let guard = inst.borrow();
+            let Some(re) = guard
+                .userdata_ref::<Option<CompiledRegexp>>()
+                .and_then(Option::as_ref)
+            else {
+                return Ok(Value::Null);
+            };
+            let Some(caps) = re.search(text.as_bytes(), start.min(text.len())) else {
+                return Ok(Value::Null);
+            };
+            let Some((begin, end)) = caps.first().copied().flatten() else {
+                return Ok(Value::Null);
+            };
+            let tbl = Table::new_ref();
+            {
+                let mut t = tbl.borrow_mut();
+                t.insert_str("begin", Value::Int(begin as i32));
+                t.insert_str("end", Value::Int(end as i32));
+            }
+            Ok(Value::Table(tbl))
+        })
+        .method("match", |vm, args| {
+            let text = args.str(vm, 0)?.to_owned();
+            let inst = args
+                .this(vm)
+                .as_instance()
+                .ok_or_else(|| VmError::runtime("regexp.match requires instance"))?
+                .clone();
+            let guard = inst.borrow();
+            let matched = guard
+                .userdata_ref::<Option<CompiledRegexp>>()
+                .and_then(Option::as_ref)
+                .is_some_and(|re| re.full_match(text.as_bytes()));
+            Ok(Value::Bool(matched))
+        })
+        .method("capture", |vm, args| {
+            let text = args.str(vm, 0)?.to_owned();
+            let start = if args.len() >= 2 {
+                args.int(vm, 1)?.max(0) as usize
+            } else {
+                0
+            };
+            let inst = args
+                .this(vm)
+                .as_instance()
+                .ok_or_else(|| VmError::runtime("regexp.capture requires instance"))?
+                .clone();
+            let guard = inst.borrow();
+            let Some(re) = guard
+                .userdata_ref::<Option<CompiledRegexp>>()
+                .and_then(Option::as_ref)
+            else {
+                return Ok(Value::Null);
+            };
+            let Some(caps) = re.search(text.as_bytes(), start.min(text.len())) else {
+                return Ok(Value::Null);
+            };
+            let arr: Vec<Value> = caps
+                .into_iter()
+                .map(|c| {
+                    let tbl = Table::new_ref();
+                    let (b, e) = c.unwrap_or((0, 0));
+                    {
+                        let mut t = tbl.borrow_mut();
+                        t.insert_str("begin", Value::Int(b as i32));
+                        t.insert_str("end", Value::Int(e as i32));
+                    }
+                    Value::Table(tbl)
+                })
+                .collect();
+            Ok(Value::Array(Rc::new(RefCell::new(arr))))
+        })
+        .method("subexpcount", |vm, args| {
+            let inst = args
+                .this(vm)
+                .as_instance()
+                .ok_or_else(|| VmError::runtime("regexp.subexpcount requires instance"))?
+                .clone();
+            let count = inst
+                .borrow()
+                .userdata_ref::<Option<CompiledRegexp>>()
+                .and_then(Option::as_ref)
+                .map_or(0, |re| re.group_count as i32);
+            Ok(Value::Int(count))
+        })
+        .method("_typeof", |_, _| Ok(Value::string("regexp")))
+        .build()
 }

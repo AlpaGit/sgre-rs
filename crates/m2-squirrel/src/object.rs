@@ -399,10 +399,12 @@ pub enum MetaMethod {
     ToString = 15,
     NewMember = 16,
     Inherited = 17,
+    /// M2LIB Squirrel 2.2.4 custom metamethod for `in` (`OP_EXISTS`, verified at `0x140251be0`).
+    Exist = 18,
 }
 
 impl MetaMethod {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
 
     /// Returns the Squirrel slot name for this metamethod.
     pub const fn name(self) -> &'static str {
@@ -425,6 +427,7 @@ impl MetaMethod {
             Self::ToString => "_tostring",
             Self::NewMember => "_newmember",
             Self::Inherited => "_inherited",
+            Self::Exist => "_exist",
         }
     }
 
@@ -449,6 +452,7 @@ impl MetaMethod {
             "_tostring" => Some(Self::ToString),
             "_newmember" => Some(Self::NewMember),
             "_inherited" => Some(Self::Inherited),
+            "_exist" => Some(Self::Exist),
             _ => None,
         }
     }
@@ -708,6 +712,35 @@ impl SqClass {
         None
     }
 
+    /// Attaches `base` as the superclass of an unlocked root native class and copies any missing
+    /// methods and metamethods from `base` without overwriting methods already defined on `self`.
+    pub fn inherit_missing_from(&mut self, base: &ClassRef) {
+        if self.base.is_none() {
+            self.base = Some(Rc::clone(base));
+        }
+        let b = base.borrow();
+        for m in b.members.iter().flatten() {
+            if let ClassMemberKind::Method(val) = &m.kind {
+                if let Some(tk) = TableKey::from_value(&m.key) {
+                    if !self.member_index.contains_key(&tk) {
+                        let idx = self.members.len();
+                        self.members.push(Some(ClassMember {
+                            key: m.key.clone(),
+                            kind: ClassMemberKind::Method(val.clone()),
+                            attributes: m.attributes.clone(),
+                        }));
+                        self.member_index.insert(tk, idx);
+                    }
+                }
+            }
+        }
+        for (i, mm) in b.metamethods.iter().enumerate() {
+            if self.metamethods[i].is_none() {
+                self.metamethods[i] = mm.clone();
+            }
+        }
+    }
+
     /// Creates a new [`SqInstance`] of `class_ref`, locking the class.
     pub fn create_instance(class_ref: &ClassRef) -> InstanceRef {
         let mut cls = class_ref.borrow_mut();
@@ -719,6 +752,7 @@ impl SqClass {
             class: Rc::clone(class_ref),
             values,
             userdata,
+            object_delegate: None,
         }))
     }
 }
@@ -740,6 +774,8 @@ pub struct SqInstance {
     pub class: ClassRef,
     pub values: Vec<Value>,
     pub userdata: Option<Box<dyn Any>>,
+    /// Optional M2LIB `Object.setDelegate(obj)` delegate target (independent of typed `userdata`).
+    pub object_delegate: Option<Value>,
 }
 
 impl SqInstance {
@@ -813,6 +849,7 @@ impl SqInstance {
             class: Rc::clone(&self.class),
             values: self.values.clone(),
             userdata,
+            object_delegate: self.object_delegate.clone(),
         }
     }
 }

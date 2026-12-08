@@ -48,6 +48,61 @@ struct CallFrame {
     generator: Option<GeneratorRef>,
     vargs: Vec<Value>,
     etraps: usize,
+    return_override: Option<Value>,
+}
+
+/// Independent coroutine execution stack for cooperative `Thread` scheduling.
+///
+/// Swapped into [`Vm`] in O(1) via [`Vm::with_thread_state`] so multiple suspended
+/// Squirrel threads coexist on one shared VM (root table, const table, delegates, RNG).
+#[derive(Default)]
+pub struct ThreadState {
+    stack: Vec<Value>,
+    frames: Vec<CallFrame>,
+    traps: Vec<TrapEntry>,
+    pending_suspend: Option<Value>,
+    suspended_root_frame: Option<usize>,
+    suspended_out_target: Option<u8>,
+    suspended_return_override: Option<Value>,
+}
+
+impl ThreadState {
+    /// Creates an empty thread execution state with small preallocated buffers.
+    pub fn new() -> Self {
+        Self {
+            // Preallocate reusable stack/frames for a Squirrel cooperative thread.
+            stack: Vec::with_capacity(64),
+            frames: Vec::with_capacity(8),
+            traps: Vec::with_capacity(4),
+            pending_suspend: None,
+            suspended_root_frame: None,
+            suspended_out_target: None,
+            suspended_return_override: None,
+        }
+    }
+
+    /// Returns `true` if this thread is currently paused in `suspend()` awaiting `wakeup()`.
+    #[inline]
+    pub fn is_suspended(&self) -> bool {
+        self.suspended_root_frame.is_some()
+    }
+
+    /// Clears all stack frames, values, and suspension state (e.g. on `Thread.exit()` / `stop()`).
+    pub fn reset(&mut self) {
+        self.stack.clear();
+        self.frames.clear();
+        self.traps.clear();
+        self.pending_suspend = None;
+        self.suspended_root_frame = None;
+        self.suspended_out_target = None;
+        self.suspended_return_override = None;
+    }
+}
+
+struct DeferredCall {
+    callee: Value,
+    this_val: Value,
+    args: Vec<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -81,10 +136,14 @@ pub struct Vm {
     max_call_depth: usize,
     max_stack_size: usize,
     error_handler: Option<Value>,
+    exception_class: Option<Value>,
     last_error_value: Option<Value>,
     pending_suspend: Option<Value>,
     suspended_root_frame: Option<usize>,
     suspended_out_target: Option<u8>,
+    suspended_return_override: Option<Value>,
+    pending_deferred_call: Option<DeferredCall>,
+    running_depth: usize,
     rng_state: u32,
     print_handler: Option<PrintHandler>,
     null_value: Value,
@@ -107,14 +166,75 @@ impl Vm {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_stack_size: DEFAULT_MAX_STACK_SIZE,
             error_handler: None,
+            exception_class: None,
             last_error_value: None,
             pending_suspend: None,
             suspended_root_frame: None,
             suspended_out_target: None,
+            suspended_return_override: None,
+            pending_deferred_call: None,
+            running_depth: 0,
             rng_state: 1,
             print_handler: None,
             null_value: Value::Null,
         }
+    }
+
+    /// Runs `f` with this VM's active execution stack swapped with `state` in O(1).
+    ///
+    /// Guarantees the previous stack is always restored when `f` returns (including on error).
+    pub fn with_thread_state<R>(
+        &mut self,
+        state: &mut ThreadState,
+        f: impl FnOnce(&mut Vm) -> R,
+    ) -> R {
+        self.swap_thread_state(state);
+        // Also clear any leftover error value from a previous thread before entering this thread.
+        self.last_error_value = None;
+        let res = f(self);
+        self.last_error_value = None;
+        self.swap_thread_state(state);
+        res
+    }
+
+    fn swap_thread_state(&mut self, state: &mut ThreadState) {
+        std::mem::swap(&mut self.stack, &mut state.stack);
+        std::mem::swap(&mut self.frames, &mut state.frames);
+        std::mem::swap(&mut self.traps, &mut state.traps);
+        std::mem::swap(&mut self.pending_suspend, &mut state.pending_suspend);
+        std::mem::swap(
+            &mut self.suspended_root_frame,
+            &mut state.suspended_root_frame,
+        );
+        std::mem::swap(
+            &mut self.suspended_out_target,
+            &mut state.suspended_out_target,
+        );
+        std::mem::swap(
+            &mut self.suspended_return_override,
+            &mut state.suspended_return_override,
+        );
+    }
+
+    /// Sets the Squirrel exception class (`setexceptionclass`).
+    pub fn set_exception_class(&mut self, cls: Option<Value>) {
+        self.exception_class = cls;
+    }
+
+    /// Signals a Squirrel `null` exception (used by native `_get`/`_set` to mean "index not found").
+    pub fn throw_null(&mut self) -> VmError {
+        self.last_error_value = Some(Value::Null);
+        VmError::runtime("null")
+    }
+
+    /// Queues a frame-level Squirrel call from inside a native closure (e.g. `closure.call`/`acall`)
+    /// so the callee runs on the VM's own frame stack and may call `suspend()` / `wait()`.
+    pub fn defer_call(&mut self, callee: Value, this_val: Value, args: Vec<Value>) {
+        self.pending_deferred_call = Some(DeferredCall {
+            callee,
+            this_val,
+            args,
+        });
     }
 
     /// Returns a handle to the root table (`roottable`).
@@ -228,9 +348,18 @@ impl Vm {
     ) -> Result<Value, VmError> {
         match self.call_suspendable(callee, this_val, args)? {
             ExecOutcome::Returned(v) => Ok(v),
-            ExecOutcome::Suspended(_) => Err(VmError::runtime(
-                "cannot suspend through non-suspendable host call",
-            )),
+            ExecOutcome::Suspended(_) => {
+                let tr: Vec<String> = self
+                    .capture_trace(0)
+                    .into_iter()
+                    .take(16)
+                    .map(|f| f.to_string())
+                    .collect();
+                Err(VmError::runtime(format!(
+                    "cannot suspend through non-suspendable host call ({})",
+                    tr.join(" <- ")
+                )))
+            }
         }
     }
 
@@ -307,7 +436,7 @@ impl Vm {
     /// When the native function returns, the VM pauses and yields `ExecOutcome::Suspended(val)`
     /// back to the caller of [`Vm::call_suspendable`] or [`Vm::wakeup`].
     pub fn suspend(&mut self, value: Value) -> Result<(), VmError> {
-        if self.frames.is_empty() {
+        if self.frames.is_empty() && self.running_depth == 0 {
             return Err(VmError::runtime(
                 "cannot suspend a vm that is not running any code",
             ));
@@ -322,6 +451,12 @@ impl Vm {
             .suspended_root_frame
             .take()
             .ok_or_else(|| VmError::runtime("cannot resume a vm that is not suspended"))?;
+        let ret_override = self.suspended_return_override.take();
+        if self.frames.len() <= root_frame_idx {
+            // Suspended via a root tail-call (no bytecode frames left to resume).
+            self.suspended_out_target = None;
+            return Ok(ExecOutcome::Returned(ret_override.unwrap_or(resume_value)));
+        }
         if let Some(dst) = self.suspended_out_target.take() {
             if let Some(frame) = self.frames.last() {
                 let slot = frame.base + usize::from(dst);
@@ -409,7 +544,8 @@ impl Vm {
         Some(tbl)
     }
 
-    fn capture_trace(&self, from_frame: usize) -> Vec<StackFrameInfo> {
+    /// Captures the current call stack starting at `from_frame` (most recent frame first).
+    pub fn capture_trace(&self, from_frame: usize) -> Vec<StackFrameInfo> {
         let mut trace = Vec::with_capacity(self.frames.len().saturating_sub(from_frame));
         for frame in self.frames[from_frame..].iter().rev() {
             let proto = &frame.closure.proto;
@@ -562,11 +698,38 @@ impl Vm {
                 .to_numeric_i32()
                 .ok_or_else(|| VmError::runtime("_cmp metamethod must return an integer"));
         }
-        Err(VmError::runtime(format!(
-            "comparison between '{}' and '{}'",
-            lhs.raw_type_name(),
-            rhs.raw_type_name()
-        )))
+        // Squirrel 2.2.4 `SQVM::ObjCmp` fallback (`sgre_steam.exe`):
+        // compares by type rank (with `null` lowest, so e.g. `null < 0` is true when
+        // `string.find` / `string.rfind` returns `null` and callers check `pos >= 0`).
+        let rank = |v: &Value| -> u8 {
+            match v {
+                Value::Null => 0,
+                Value::Bool(_) => 1,
+                Value::Int(_) | Value::Float(_) => 2,
+                Value::String(_) => 3,
+                Value::Table(_) => 4,
+                Value::Array(_) => 5,
+                Value::Closure(_) | Value::NativeClosure(_) => 6,
+                Value::Generator(_) => 7,
+                Value::Class(_) => 8,
+                Value::Instance(_) => 9,
+                Value::WeakRef(_) => 10,
+                Value::UserPointer(_) => 11,
+            }
+        };
+        let ra = rank(lhs);
+        let rb = rank(rhs);
+        if ra != rb {
+            return Ok(if ra < rb { -1 } else { 1 });
+        }
+        if let (Value::Bool(a), Value::Bool(b)) = (lhs, rhs) {
+            return Ok(match a.cmp(b) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            });
+        }
+        Ok(0)
     }
 
     fn find_metamethod(&self, val: &Value, mm: MetaMethod) -> Option<Value> {
@@ -603,6 +766,14 @@ impl Vm {
             Value::Instance(_) => Some(&self.delegates.instance),
             Value::WeakRef(_) => Some(&self.delegates.weakref),
             Value::Null | Value::UserPointer(_) => None,
+        }
+    }
+
+    /// Looks up a property/slot on `obj`, invoking delegates and `_get` metamethods.
+    pub fn get_property(&mut self, obj: &Value, key: &Value) -> Result<Option<Value>, VmError> {
+        match self.get_slot(obj, key, false)? {
+            LookupOutcome::Found(v) => Ok(Some(v)),
+            LookupOutcome::NotFound => Ok(None),
         }
     }
 
@@ -670,15 +841,17 @@ impl Vm {
                 if let Some(v) = inst.borrow().get(key) {
                     return Ok(LookupOutcome::Found(v));
                 }
+                // Check built-in instance delegate (`weakref`, `getclass`, `rawget`, `rawset`,
+                // `rawin`, `tostring`) before `_get` so delegated objects never hijack them.
+                if let Some(v) = self.delegates.instance.borrow().raw_get(key) {
+                    return Ok(LookupOutcome::Found(v));
+                }
                 let getter = inst.borrow().class.borrow().metamethod(MetaMethod::Get);
                 if let Some(mm) = getter {
                     match self.invoke_get_metamethod(&mm, obj, key)? {
                         LookupOutcome::Found(v) => return Ok(LookupOutcome::Found(v)),
                         LookupOutcome::NotFound => {}
                     }
-                }
-                if let Some(v) = self.delegates.instance.borrow().raw_get(key) {
-                    return Ok(LookupOutcome::Found(v));
                 }
             }
             Value::Class(cls) => {
@@ -762,28 +935,40 @@ impl Vm {
     }
 
     /// Squirrel 2.2.4 `SQVM::Set`.
-    fn set_slot(&mut self, obj: &Value, key: &Value, val: Value) -> Result<(), VmError> {
-        match obj {
+    pub fn set_slot(&mut self, obj: &Value, key: &Value, val: Value) -> Result<(), VmError> {
+        self.set_slot_inner(obj, key, val, false)
+    }
+
+    fn set_slot_inner(
+        &mut self,
+        obj: &Value,
+        key: &Value,
+        val: Value,
+        self_fallback: bool,
+    ) -> Result<(), VmError> {
+        let found = match obj {
             Value::Table(t) => {
                 if t.borrow_mut().set_existing(key, val.clone()) {
                     return Ok(());
                 }
                 let mut cur = t.borrow().delegate();
                 let mut hops = 0usize;
+                let mut handled = false;
                 while let Some(del) = cur {
                     hops += 1;
                     if hops > 64 {
                         return Err(VmError::runtime("delegate cycle detected"));
                     }
                     if let Some(setter) = del.borrow().raw_get_str(MetaMethod::Set.name()) {
-                        return self.invoke_set_metamethod(&setter, obj, key, val);
+                        handled = self.invoke_set_metamethod(&setter, obj, key, val.clone())?;
+                        if handled {
+                            return Ok(());
+                        }
+                        break;
                     }
                     cur = del.borrow().delegate();
                 }
-                Err(VmError::runtime(format!(
-                    "the index '{}' does not exist",
-                    key.default_to_string()
-                )))
+                handled
             }
             Value::Array(a) => {
                 let idx = key.to_numeric_i32().ok_or_else(|| {
@@ -794,7 +979,7 @@ impl Vm {
                     return Err(VmError::runtime("array index out of bounds"));
                 }
                 guard[idx as usize] = val;
-                Ok(())
+                return Ok(());
             }
             Value::Instance(inst) => {
                 if inst.borrow_mut().set(key, val.clone())? {
@@ -802,28 +987,51 @@ impl Vm {
                 }
                 let setter = inst.borrow().class.borrow().metamethod(MetaMethod::Set);
                 if let Some(mm) = setter {
-                    return self.invoke_set_metamethod(&mm, obj, key, val);
+                    if self.invoke_set_metamethod(&mm, obj, key, val.clone())? {
+                        return Ok(());
+                    }
                 }
-                Err(VmError::runtime(format!(
-                    "the index '{}' does not exist",
-                    key.default_to_string()
-                )))
+                false
             }
             Value::Class(cls) => {
-                if cls.borrow_mut().set(key, val) {
+                if cls.borrow_mut().set(key, val.clone()) {
                     return Ok(());
                 }
-                Err(VmError::runtime(format!(
-                    "the index '{}' does not exist",
-                    key.default_to_string()
-                )))
+                false
             }
-            _ => Err(VmError::runtime(format!(
-                "indexing {} with {}",
-                obj.raw_type_name(),
-                key.raw_type_name()
-            ))),
+            _ => {
+                return Err(VmError::runtime(format!(
+                    "indexing {} with {}",
+                    obj.raw_type_name(),
+                    key.raw_type_name()
+                )));
+            }
+        };
+        if found {
+            return Ok(());
         }
+        // Squirrel 2.2.4 `SQVM::Set` (`self_fallback`): when assigning to an unqualified variable
+        // inside a method (`SET r0[key] = val`), fall back to the closure's root table.
+        if self_fallback {
+            if let Some(frame) = self.frames.last() {
+                if let Some(cur_this) = self.stack.get(frame.base) {
+                    if cur_this.sq_eq(obj) {
+                        let root = frame
+                            .closure
+                            .root
+                            .as_ref()
+                            .map_or_else(|| Rc::clone(&self.root_table), Rc::clone);
+                        if root.borrow_mut().set_existing(key, val) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Err(VmError::runtime(format!(
+            "the index '{}' does not exist",
+            key.default_to_string()
+        )))
     }
 
     fn invoke_set_metamethod(
@@ -832,20 +1040,17 @@ impl Vm {
         obj: &Value,
         key: &Value,
         val: Value,
-    ) -> Result<(), VmError> {
+    ) -> Result<bool, VmError> {
         let prev_err = self.last_error_value.take();
         match self.call_value(setter, obj.clone(), &[key.clone(), val]) {
             Ok(_) => {
                 self.last_error_value = prev_err;
-                Ok(())
+                Ok(true)
             }
             Err(err) => {
                 if matches!(self.last_error_value, Some(Value::Null)) {
                     self.last_error_value = prev_err;
-                    Err(VmError::runtime(format!(
-                        "the index '{}' does not exist",
-                        key.default_to_string()
-                    )))
+                    Ok(false)
                 } else {
                     Err(err)
                 }
@@ -925,7 +1130,7 @@ impl Vm {
     }
 
     /// Squirrel 2.2.4 `SQVM::Exists` (`in` operator).
-    fn slot_exists(&mut self, obj: &Value, key: &Value) -> Result<bool, VmError> {
+    pub fn slot_exists(&mut self, obj: &Value, key: &Value) -> Result<bool, VmError> {
         if matches!(key, Value::Null) {
             return Ok(false);
         }
@@ -933,6 +1138,10 @@ impl Vm {
             Value::Table(t) => {
                 if t.borrow().raw_exists(key) {
                     return Ok(true);
+                }
+                if let Some(mm) = self.find_metamethod(obj, MetaMethod::Exist) {
+                    let res = self.call_value(&mm, obj.clone(), std::slice::from_ref(key))?;
+                    return Ok(res.is_truthy());
                 }
                 let mut cur = t.borrow().delegate();
                 let mut hops = 0usize;
@@ -948,7 +1157,17 @@ impl Vm {
                 }
                 Ok(false)
             }
-            Value::Instance(i) => Ok(i.borrow().exists(key)),
+            Value::Instance(i) => {
+                if i.borrow().exists(key) {
+                    return Ok(true);
+                }
+                let exist_mm = i.borrow().class.borrow().metamethod(MetaMethod::Exist);
+                if let Some(mm) = exist_mm {
+                    let res = self.call_value(&mm, obj.clone(), std::slice::from_ref(key))?;
+                    return Ok(res.is_truthy());
+                }
+                Ok(false)
+            }
             Value::Class(c) => Ok(c.borrow().exists(key)),
             Value::Array(a) => Ok(key
                 .to_numeric_i32()
@@ -1042,6 +1261,26 @@ impl Vm {
                 }
                 let func = Rc::clone(&nc.func);
                 let result = func(self, NativeArgs::new(args_base, nparams))?;
+                if let Some(deferred) = self.pending_deferred_call.take() {
+                    let total = 1 + deferred.args.len();
+                    let next_base = self
+                        .frames
+                        .last()
+                        .map_or(args_base, |f| f.top)
+                        .max(args_base);
+                    self.ensure_stack(next_base + total)?;
+                    self.stack[next_base] = deferred.this_val;
+                    for (i, a) in deferred.args.into_iter().enumerate() {
+                        self.stack[next_base + 1 + i] = a;
+                    }
+                    return self.invoke_callable(
+                        &deferred.callee,
+                        next_base,
+                        total,
+                        out_target,
+                        is_root,
+                    );
+                }
                 Ok(Some(result))
             }
             Value::Class(cls) => {
@@ -1049,20 +1288,44 @@ impl Vm {
                 let inst_val = Value::Instance(Rc::clone(&inst));
                 let ctor = cls.borrow().get_str("constructor");
                 if let Some(ctor_val) = ctor {
-                    let pos_args = self.stack[args_base + 1..args_base + nparams].to_vec();
-                    self.call_value(&ctor_val, inst_val.clone(), &pos_args)?;
+                    if let Value::Closure(closure) = ctor_val {
+                        if !closure.proto.is_generator {
+                            self.stack[args_base] = inst_val.clone();
+                            let pushed = self
+                                .start_closure(closure, args_base, nparams, out_target, is_root)?;
+                            if pushed.is_none() {
+                                if let Some(frame) = self.frames.last_mut() {
+                                    frame.return_override = Some(inst_val);
+                                }
+                                return Ok(None);
+                            }
+                            return Ok(Some(inst_val));
+                        }
+                        let pos_args = self.stack[args_base + 1..args_base + nparams].to_vec();
+                        self.call_value(&Value::Closure(closure), inst_val.clone(), &pos_args)?;
+                    } else {
+                        let pos_args = self.stack[args_base + 1..args_base + nparams].to_vec();
+                        self.call_value(&ctor_val, inst_val.clone(), &pos_args)?;
+                    }
                 }
                 Ok(Some(inst_val))
             }
             Value::Table(_) | Value::Instance(_) => {
                 if let Some(mm) = self.find_metamethod(callee, MetaMethod::Call) {
                     // Squirrel 2.2.4 `_call(original_this, args...)` with `this = callee`.
-                    let mut forwarded = Vec::with_capacity(nparams);
+                    // Invoke directly through the VM frame stack so `_call` can suspend cleanly.
+                    let total = 1 + nparams;
+                    let next_base = self
+                        .frames
+                        .last()
+                        .map_or(args_base, |f| f.top)
+                        .max(args_base + nparams);
+                    self.ensure_stack(next_base + total)?;
+                    self.stack[next_base] = callee.clone();
                     for i in 0..nparams {
-                        forwarded.push(self.stack[args_base + i].clone());
+                        self.stack[next_base + 1 + i] = self.stack[args_base + i].clone();
                     }
-                    let res = self.call_value(&mm, callee.clone(), &forwarded)?;
-                    Ok(Some(res))
+                    self.invoke_callable(&mm, next_base, total, out_target, is_root)
                 } else {
                     Err(VmError::runtime(format!(
                         "attempt to call '{}'",
@@ -1149,6 +1412,7 @@ impl Vm {
             generator: None,
             vargs,
             etraps: 0,
+            return_override: None,
         });
         Ok(None)
     }
@@ -1223,22 +1487,34 @@ impl Vm {
             generator: Some(Rc::clone(generator)),
             vargs,
             etraps,
+            return_override: None,
         });
         Ok(())
     }
 
     /// Main bytecode execution loop. Handles all 61 opcodes and exception unwinding.
     fn execute_loop(&mut self, root_frame_idx: usize) -> Result<ExecOutcome, VmError> {
+        self.running_depth += 1;
+        let res = self.execute_loop_inner(root_frame_idx);
+        self.running_depth -= 1;
+        res
+    }
+
+    fn execute_loop_inner(&mut self, root_frame_idx: usize) -> Result<ExecOutcome, VmError> {
         loop {
             match self.step_instruction() {
                 Ok(StepSignal::Continue) => {}
                 Ok(StepSignal::Returned(val)) => return Ok(ExecOutcome::Returned(val)),
                 Ok(StepSignal::Suspended(val)) => return Ok(ExecOutcome::Suspended(val)),
                 Err(err) => {
-                    let thrown = self
-                        .last_error_value
-                        .clone()
-                        .unwrap_or_else(|| Value::string(&err.to_string()));
+                    let thrown = self.last_error_value.take().unwrap_or_else(|| {
+                        let tr = self.capture_trace(root_frame_idx);
+                        if let Some(top) = tr.first() {
+                            Value::string(&format!("{err} at {top}"))
+                        } else {
+                            Value::string(&err.to_string())
+                        }
+                    });
                     if !self.try_unwind_to_trap(root_frame_idx, thrown.clone()) {
                         let trace = self.capture_trace(root_frame_idx);
                         self.unwind_all(root_frame_idx);
@@ -1490,7 +1766,9 @@ impl Vm {
             Opcode::Get => {
                 let obj = self.stack[base + ins.arg1 as usize].clone();
                 let key = self.stack[base + usize::from(ins.arg2)].clone();
-                match self.get_slot(&obj, &key, false)? {
+                // Verified in Squirrel 2.2.4 (`DLOAD` + `OP_GET` on `r0` = `this`):
+                // free-variable lookups emitted via `OP_GET` on `r0` fall back to roottable.
+                match self.get_slot(&obj, &key, ins.arg1 == 0)? {
                     LookupOutcome::Found(val) => {
                         self.stack[base + usize::from(ins.arg0)] = val;
                     }
@@ -1507,7 +1785,7 @@ impl Vm {
                 let obj = self.stack[base + ins.arg1 as usize].clone();
                 let key = self.stack[base + usize::from(ins.arg2)].clone();
                 let val = self.stack[base + usize::from(ins.arg3)].clone();
-                self.set_slot(&obj, &key, val.clone())?;
+                self.set_slot_inner(&obj, &key, val.clone(), ins.arg1 == 0)?;
                 if ins.arg0 != NO_TARGET {
                     self.stack[base + usize::from(ins.arg0)] = val;
                 }
@@ -1710,15 +1988,21 @@ impl Vm {
                     frame.is_root,
                 )?;
                 if let Some(val) = res {
+                    let effective = frame.return_override.clone().unwrap_or(val);
                     if let Some(suspend_val) = self.pending_suspend.take() {
                         self.suspended_out_target = frame.out_target;
+                        self.suspended_return_override = frame.return_override;
                         return Ok(StepSignal::Suspended(suspend_val));
                     }
                     if frame.is_root {
-                        return Ok(StepSignal::Returned(val));
+                        return Ok(StepSignal::Returned(effective));
                     }
                     if let (Some(dst), Some(caller)) = (frame.out_target, self.frames.last()) {
-                        self.stack[caller.base + usize::from(dst)] = val;
+                        self.stack[caller.base + usize::from(dst)] = effective;
+                    }
+                } else if let Some(ret_ov) = frame.return_override {
+                    if let Some(new_frame) = self.frames.last_mut() {
+                        new_frame.return_override = Some(ret_ov);
                     }
                 }
             }
@@ -1733,6 +2017,7 @@ impl Vm {
                     .frames
                     .pop()
                     .ok_or_else(|| VmError::runtime("empty call stack"))?;
+                let retval = frame.return_override.unwrap_or(retval);
                 for _ in 0..frame.etraps {
                     self.traps.pop();
                 }
