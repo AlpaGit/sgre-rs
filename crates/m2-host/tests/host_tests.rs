@@ -1886,15 +1886,26 @@ mod sgre_real {
         );
         {
             let sc2 = host.scene().borrow();
-            let has_config = sc2.motions.values().any(|m| {
-                m.visible
-                    && m.resource_path == "motion/config.psb"
-                    && m.chara == "CONFIG1"
-                    && m.motion == "normal"
-            });
+            let cfg_motion = sc2
+                .motions
+                .values()
+                .find(|m| {
+                    m.visible
+                        && m.resource_path == "motion/config.psb"
+                        && m.chara == "CONFIG1"
+                        && m.motion == "normal"
+                })
+                .expect("clicking CONFIG must open visible motion/config.psb (CONFIG1::normal)");
+            let mut dl = m2_motion::DrawList::new();
             assert!(
-                has_config,
-                "clicking CONFIG must open visible motion/config.psb (CONFIG1::normal)"
+                sc2.evaluate_motion_draw_list(cfg_motion.id, &mut dl),
+                "CONFIG1::normal DrawList evaluation must succeed"
+            );
+            assert!(
+                dl.commands().len() >= 30 && dl.vertices().len() >= 5000,
+                "CONFIG1::normal must render its Layout-grouped tabs, options, and controls (got {} cmds, {} verts)",
+                dl.commands().len(),
+                dl.vertices().len()
             );
         }
 

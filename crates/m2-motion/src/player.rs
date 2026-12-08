@@ -1280,11 +1280,15 @@ impl<'a> MotionPlayer<'a> {
                     0.0
                 },
             ) else {
-                // When a `LayerType::StencilComposite` mask layer transitions to an `Empty`
-                // keyframe (e.g. `MSGWIN/show` `[00] ベースグラデ` at `t=60..88` after wipe-in),
-                // masking ends and its still-active children (`[01] ウィンドウ`) continue drawing
-                // unmasked with the parent transform.
-                if layer.layer_type == LayerType::StencilComposite {
+                // When a `StencilComposite` mask layer transitions to an `Empty` keyframe (e.g.
+                // `MSGWIN/show` `[00] ベースグラデ` at `t=60..88` after wipe-in), or a `Layout`
+                // grouping folder has `Empty` keyframes (`motion/config.psb` `group_bg`,
+                // `group_page`, `layout`), it acts as an identity passthrough container so active
+                // children still evaluate and draw.
+                if matches!(
+                    layer.layer_type,
+                    LayerType::StencilComposite | LayerType::Layout
+                ) {
                     let (
                         p_mat,
                         p_pos,
@@ -2122,16 +2126,31 @@ impl<'a> MotionPlayer<'a> {
             };
             let wrapped_child_time = wrap_child_motion_time(child_mdef, raw_child_clock);
 
-            // Push this nested layer label BEFORE resolving `effective_motion_time` so a
-            // parameterized child motion (`bt_newgame::disable`, `bt_newgame::select`) reads its
-            // own scoped variables (`disable`, `select`).
-            let pushed = if self.active_child_depth < MAX_NESTED_DEPTH {
+            // Push ancestor layout labels (e.g. `lay01` for `lay01::select`, `lay01::active`) and
+            // this nested motion label (`bt_newgame`, `tg1`) BEFORE resolving `effective_motion_time`
+            // so parameterized child motions read their scoped variables.
+            let saved_depth = self.active_child_depth;
+            let mut anc_labels: [&str; 8] = [""; 8];
+            let mut anc_count = 0usize;
+            let mut p_rel = layer.parent_rel;
+            while p_rel >= 0 && anc_count < anc_labels.len() {
+                let pl = &layers[p_rel as usize];
+                if !pl.label.is_empty() {
+                    anc_labels[anc_count] = pl.label.as_str();
+                    anc_count += 1;
+                }
+                p_rel = pl.parent_rel;
+            }
+            for lbl in anc_labels[..anc_count].iter().rev() {
+                if self.active_child_depth < MAX_NESTED_DEPTH {
+                    self.active_child_stack[self.active_child_depth] = Some(*lbl);
+                    self.active_child_depth += 1;
+                }
+            }
+            if self.active_child_depth < MAX_NESTED_DEPTH {
                 self.active_child_stack[self.active_child_depth] = Some(layer.label.as_str());
                 self.active_child_depth += 1;
-                true
-            } else {
-                false
-            };
+            }
 
             let child_time = self.effective_motion_time(child_motion_idx, wrapped_child_time);
             let child_clock = if child_mdef.parameterize.is_some() {
@@ -2165,10 +2184,10 @@ impl<'a> MotionPlayer<'a> {
                 mode,
                 draw_list,
             );
-            if pushed {
-                self.active_child_depth -= 1;
-                self.active_child_stack[self.active_child_depth] = None;
+            for slot_idx in saved_depth..self.active_child_depth {
+                self.active_child_stack[slot_idx] = None;
             }
+            self.active_child_depth = saved_depth;
         }
     }
 }
