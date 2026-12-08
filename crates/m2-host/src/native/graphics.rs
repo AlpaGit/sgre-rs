@@ -8,13 +8,16 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use m2_archive::PsbRef;
 use m2_squirrel::{ClassRef, NativeClassBuilder, SqClass, SqString, Table, Value, Vm, VmError};
 
+use crate::motion_runtime::motion_contains;
 use crate::native::motion::parse_motion_psb_meta;
 use crate::psb_bridge::{BinaryData, PsbClasses, PsbObjectData, PsbValueData};
-use crate::scene::{LayerKind, SceneGraph};
+use crate::scene::{LayerKind, LayerNode, SceneGraph};
+use crate::tween::{TweenTarget, TweenValue};
 use crate::vfs::Vfs;
 
 /// Extra transform/link state attached lazily to `AffineLayer` (`SQAffineLayer`, `0x14005a520`).
@@ -185,25 +188,43 @@ pub fn register_graphics_classes(
         .method("drawBlend2D", |_, _| Ok(Value::Null))
         .build();
     let raw_tex_cls = build_raw_tex_class(Rc::clone(&layer_base_cls), Rc::clone(&scene));
-    let layer_raw_tex_cls = NativeClassBuilder::derived(Rc::clone(&raw_tex_cls))
-        .method("setRot", |_, _| Ok(Value::Null))
-        .method("setPrimaryScale", |_, _| Ok(Value::Null))
-        .method("setCoord", |_, _| Ok(Value::Null))
-        .method("setLeft", |_, _| Ok(Value::Null))
-        .method("getLeft", |_, _| Ok(Value::Float(0.0)))
-        .method("setTop", |_, _| Ok(Value::Null))
-        .method("getTop", |_, _| Ok(Value::Float(0.0)))
-        .method("generateNoise", |_, _| Ok(Value::Null))
-        .method("drawBlend2D", |_, _| Ok(Value::Null))
-        .build();
+    let layer_raw_tex_cls = build_layer_raw_tex_class(Rc::clone(&raw_tex_cls), Rc::clone(&scene));
 
     // 12. `FillRect` (`0x14004f0a0`), `Capture` (`0x14028eec0`), `Captured` (`0x14028f400`), `LayerCaptured` (`0x140063430`)
     let fill_rect_cls = build_fill_rect_class(Rc::clone(&layer_base_cls), Rc::clone(&scene));
     let capture_cls = build_capture_class(Rc::clone(&layer_base_cls), Rc::clone(&scene));
     let captured_cls = build_captured_class(Rc::clone(&layer_base_cls), Rc::clone(&scene));
     let layer_captured_cls = NativeClassBuilder::derived(Rc::clone(&captured_cls))
-        .method("setRot", |_, _| Ok(Value::Null))
-        .method("setPrimaryScale", |_, _| Ok(Value::Null))
+        .method("setRot", {
+            let sc = Rc::clone(&scene);
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setPrimaryScale", {
+            let sc = Rc::clone(&scene);
+            move |vm, args| {
+                let s = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = s;
+                    h.scale_y = s;
+                    n.scale_x = s;
+                    n.scale_y = s;
+                });
+                Ok(Value::Null)
+            }
+        })
         .build();
 
     // 13. `DrawObject` (`0x14005f8c0`), `LayerDraw`, `NativeTextureRef` (`0x14029e3d0`), Modulators, Image decoders, Blend2D
@@ -215,10 +236,61 @@ pub fn register_graphics_classes(
             let sc = Rc::clone(&scene);
             move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::DrawObject)
         })
-        .method("setRot", |_, _| Ok(Value::Null))
-        .method("setPrimaryScale", |_, _| Ok(Value::Null))
-        .method("setOpacity", |_, _| Ok(Value::Null))
-        .method("getOpacity", |_, _| Ok(Value::Float(1.0)))
+        .method("setRot", {
+            let sc = Rc::clone(&scene);
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setPrimaryScale", {
+            let sc = Rc::clone(&scene);
+            move |vm, args| {
+                let s = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = s;
+                    h.scale_y = s;
+                    n.scale_x = s;
+                    n.scale_y = s;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setOpacity", {
+            let sc = Rc::clone(&scene);
+            move |vm, args| {
+                let o = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.opacity = o;
+                    n.opacity = o;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getOpacity", {
+            let sc = Rc::clone(&scene);
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.opacity,
+                    1.0,
+                )))
+            }
+        })
         .build();
     let native_tex_cls = NativeClassBuilder::new()
         .method("constructor", |_, _| Ok(Value::Null))
@@ -346,13 +418,106 @@ pub fn register_graphics_classes(
     vm.register_class("Blend2D", blend2d_cls);
 }
 
+fn with_layer_mut(
+    _vm: &Vm,
+    this: &Value,
+    scene: &Rc<RefCell<SceneGraph>>,
+    f: impl FnOnce(&mut LayerHandle, &mut LayerNode),
+) {
+    if let Some(inst) = this.as_instance() {
+        let mut g = inst.borrow_mut();
+        if let Some(h) = g.userdata_mut::<LayerHandle>() {
+            if let Some(node) = scene.borrow_mut().layers.get_mut(&h.id) {
+                f(h, node);
+            }
+        }
+    }
+}
+
+fn read_layer_f32(
+    this: &Value,
+    scene: &Rc<RefCell<SceneGraph>>,
+    f: impl FnOnce(&LayerNode) -> f32,
+    default: f32,
+) -> f32 {
+    layer_id_of(this)
+        .and_then(|id| scene.borrow().layers.get(&id).map(f))
+        .unwrap_or(default)
+}
+
+fn read_layer_i32(
+    this: &Value,
+    scene: &Rc<RefCell<SceneGraph>>,
+    f: impl FnOnce(&LayerNode) -> i32,
+    default: i32,
+) -> i32 {
+    layer_id_of(this)
+        .and_then(|id| scene.borrow().layers.get(&id).map(f))
+        .unwrap_or(default)
+}
+
+fn read_layer_bool(
+    this: &Value,
+    scene: &Rc<RefCell<SceneGraph>>,
+    f: impl FnOnce(&LayerNode) -> bool,
+    default: bool,
+) -> bool {
+    layer_id_of(this)
+        .and_then(|id| scene.borrow().layers.get(&id).map(f))
+        .unwrap_or(default)
+}
+
+fn layer_contains_point(scene: &SceneGraph, id: u64, px: f32, py: f32) -> bool {
+    let Some(node) = scene.layers.get(&id) else {
+        return false;
+    };
+    if !node.visible || node.opacity <= 0.0 {
+        return false;
+    }
+    let world_off = scene.layer_world_offset(node.owner_id);
+    // Check any active motions owned by this layer first.
+    for m in scene.motions.values() {
+        if m.layer_id == Some(id) || m.owner_id == Some(id) {
+            let moff = [world_off[0] + node.x, world_off[1] + node.y];
+            if motion_contains(m, moff, px, py) {
+                return true;
+            }
+        }
+    }
+    // Transform `(px, py)` into layer-local space and check `[0..width, 0..height]`.
+    if node.width <= 0.0 || node.height <= 0.0 {
+        return false;
+    }
+    let sx = if node.scale_x.abs() > 1e-6 {
+        node.scale_x
+    } else {
+        return false;
+    };
+    let sy = if node.scale_y.abs() > 1e-6 {
+        node.scale_y
+    } else {
+        return false;
+    };
+    let dx = px - (world_off[0] + node.x + node.offset_x);
+    let dy = py - (world_off[1] + node.y + node.offset_y);
+    let rad = -node.angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let rx = dx * c - dy * s;
+    let ry = dx * s + dy * c;
+    let lx = rx / sx + node.origin_x;
+    let ly = ry / sy + node.origin_y;
+    lx >= 0.0 && lx < node.width && ly >= 0.0 && ly < node.height
+}
+
 fn init_layer_instance(
     vm: &mut Vm,
     args: &m2_squirrel::NativeArgs,
     scene: &Rc<RefCell<SceneGraph>>,
     kind: LayerKind,
 ) -> Result<Value, VmError> {
-    let owner_arg = args.get(vm, 0).cloned();
+    let owner_arg = (0..args.len())
+        .find_map(|i| args.get(vm, i).filter(|v| layer_id_of(v).is_some()))
+        .cloned();
     let owner_id = owner_arg.as_ref().and_then(layer_id_of);
     let mut sg = scene.borrow_mut();
     let w = sg.width as f32;
@@ -428,52 +593,82 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                 .unwrap_or(0);
             Ok(Value::Int(p))
         })
-        .method("setSmoothing", |vm, args| {
-            let b = args.bool(vm, 0);
-            if let Some(inst) = args.this(vm).as_instance() {
-                if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setSmoothing", {
+            let sc = s();
+            move |vm, args| {
+                let b = args.bool(vm, 0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.smoothing = b;
-                }
+                    n.smoothing = b;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getSmoothing", |vm, args| {
-            let b = args
-                .this(vm)
-                .as_instance()
-                .and_then(|i| {
-                    i.borrow()
-                        .userdata_ref::<LayerHandle>()
-                        .map(|h| h.smoothing)
-                })
-                .unwrap_or(true);
-            Ok(Value::Bool(b))
+        .method("getSmoothing", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Bool(read_layer_bool(
+                    args.this(vm),
+                    &sc,
+                    |n| n.smoothing,
+                    true,
+                )))
+            }
         })
         .method("setVisible", {
             let sc = s();
             move |vm, args| {
                 let b = args.bool(vm, 0);
-                if let Some(inst) = args.this(vm).as_instance() {
-                    if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
-                        h.visible = b;
-                        if let Some(node) = sc.borrow_mut().layers.get_mut(&h.id) {
-                            node.visible = b;
-                        }
-                    }
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.visible = b;
+                    n.visible = b;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getVisible", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Bool(read_layer_bool(
+                    args.this(vm),
+                    &sc,
+                    |n| n.visible,
+                    true,
+                )))
+            }
+        })
+        .method("stopAnime", {
+            let sc = s();
+            move |vm, args| {
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    sc.borrow_mut().stop_tweens(id);
                 }
                 Ok(Value::Null)
             }
         })
-        .method("getVisible", |vm, args| {
-            let b = args
-                .this(vm)
-                .as_instance()
-                .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.visible))
-                .unwrap_or(true);
-            Ok(Value::Bool(b))
+        .method("stopAnimate", {
+            let sc = s();
+            move |vm, args| {
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    sc.borrow_mut().stop_tweens(id);
+                }
+                Ok(Value::Null)
+            }
         })
-        .method("stopAnime", |_, _| Ok(Value::Null))
-        .method("getAnimating", |_, _| Ok(Value::Bool(false)))
+        .method("getAnimating", {
+            let sc = s();
+            move |vm, args| {
+                let a = layer_id_of(args.this(vm)).is_some_and(|id| sc.borrow().is_animating(id));
+                Ok(Value::Bool(a))
+            }
+        })
+        .method("isAnimating", {
+            let sc = s();
+            move |vm, args| {
+                let a = layer_id_of(args.this(vm)).is_some_and(|id| sc.borrow().is_animating(id));
+                Ok(Value::Bool(a))
+            }
+        })
         .method("setOffset", {
             let sc = s();
             move |vm, args| {
@@ -485,36 +680,79 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                if let Some(inst) = args.this(vm).as_instance() {
-                    if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
-                        h.offset_x = x;
-                        h.offset_y = y;
-                        if let Some(node) = sc.borrow_mut().layers.get_mut(&h.id) {
-                            node.x = x;
-                            node.y = y;
-                        }
-                    }
-                }
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.offset_x = x;
+                    h.offset_y = y;
+                    n.offset_x = x;
+                    n.offset_y = y;
+                    n.x = x;
+                    n.y = y;
+                });
                 Ok(Value::Null)
             }
         })
-        .method("getOffsetX", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_x))
-                    .unwrap_or(0.0),
-            ))
+        .method("getOffsetX", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.offset_x,
+                    0.0,
+                )))
+            }
         })
-        .method("getOffsetY", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_y))
-                    .unwrap_or(0.0),
-            ))
+        .method("getOffsetY", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.offset_y,
+                    0.0,
+                )))
+            }
         })
-        .method("setCenter", |_, _| Ok(Value::Null))
+        .method("setCenter", {
+            let sc = s();
+            move |vm, args| {
+                let cx = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let cy = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.origin_x = cx;
+                    n.origin_y = cy;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getCenterX", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.origin_x,
+                    0.0,
+                )))
+            }
+        })
+        .method("getCenterY", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.origin_y,
+                    0.0,
+                )))
+            }
+        })
         .method("setScale", {
             let sc = s();
             move |vm, args| {
@@ -526,34 +764,36 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(sx);
-                if let Some(inst) = args.this(vm).as_instance() {
-                    if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
-                        h.scale_x = sx;
-                        h.scale_y = sy;
-                        if let Some(node) = sc.borrow_mut().layers.get_mut(&h.id) {
-                            node.scale_x = sx;
-                            node.scale_y = sy;
-                        }
-                    }
-                }
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = sx;
+                    h.scale_y = sy;
+                    n.scale_x = sx;
+                    n.scale_y = sy;
+                });
                 Ok(Value::Null)
             }
         })
-        .method("getScaleX", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.scale_x))
-                    .unwrap_or(1.0),
-            ))
+        .method("getScaleX", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.scale_x,
+                    1.0,
+                )))
+            }
         })
-        .method("getScaleY", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.scale_y))
-                    .unwrap_or(1.0),
-            ))
+        .method("getScaleY", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.scale_y,
+                    1.0,
+                )))
+            }
         })
         .method("setZoom", {
             let sc = s();
@@ -566,16 +806,12 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(sx);
-                if let Some(inst) = args.this(vm).as_instance() {
-                    if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
-                        h.scale_x = sx;
-                        h.scale_y = sy;
-                        if let Some(node) = sc.borrow_mut().layers.get_mut(&h.id) {
-                            node.scale_x = sx;
-                            node.scale_y = sy;
-                        }
-                    }
-                }
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = sx;
+                    h.scale_y = sy;
+                    n.scale_x = sx;
+                    n.scale_y = sy;
+                });
                 Ok(Value::Null)
             }
         })
@@ -586,14 +822,10 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                if let Some(inst) = args.this(vm).as_instance() {
-                    if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
-                        h.angle_deg = deg;
-                        if let Some(node) = sc.borrow_mut().layers.get_mut(&h.id) {
-                            node.angle_deg = deg;
-                        }
-                    }
-                }
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
                 Ok(Value::Null)
             }
         })
@@ -605,77 +837,427 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
                 let deg = rad.to_degrees();
-                if let Some(inst) = args.this(vm).as_instance() {
-                    if let Some(h) = inst.borrow_mut().userdata_mut::<LayerHandle>() {
-                        h.angle_deg = deg;
-                        if let Some(node) = sc.borrow_mut().layers.get_mut(&h.id) {
-                            node.angle_deg = deg;
-                        }
-                    }
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getAngleDeg", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.angle_deg,
+                    0.0,
+                )))
+            }
+        })
+        .method("getAngleRad", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.angle_deg.to_radians(),
+                    0.0,
+                )))
+            }
+        })
+        .method("animateOffset", {
+            let sc = s();
+            move |vm, args| {
+                // `animateOffset(x, y, time_ticks, accel?, delay?)` (`0x140231410` -> `0x1404f5fc0`)
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 4)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg
+                        .layers
+                        .get(&id)
+                        .map_or([0.0, 0.0], |n| [n.offset_x, n.offset_y]);
+                    sg.start_tween(
+                        TweenTarget::LayerOffset(id),
+                        TweenValue::F2(start),
+                        TweenValue::F2([x, y]),
+                        ticks,
+                        delay,
+                        accel,
+                    );
                 }
                 Ok(Value::Null)
             }
         })
-        .method("getAngleDeg", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.angle_deg)
-                    })
-                    .unwrap_or(0.0),
-            ))
+        .method("animateCenter", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 4)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg
+                        .layers
+                        .get(&id)
+                        .map_or([0.0, 0.0], |n| [n.origin_x, n.origin_y]);
+                    sg.start_tween(
+                        TweenTarget::LayerCenter(id),
+                        TweenValue::F2(start),
+                        TweenValue::F2([x, y]),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
         })
-        .method("getAngleRad", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.angle_deg.to_radians())
-                    })
-                    .unwrap_or(0.0),
-            ))
+        .method("animateScale", {
+            let sc = s();
+            move |vm, args| {
+                let sx = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let sy = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(sx);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 4)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg
+                        .layers
+                        .get(&id)
+                        .map_or([1.0, 1.0], |n| [n.scale_x, n.scale_y]);
+                    sg.start_tween(
+                        TweenTarget::LayerScale(id),
+                        TweenValue::F2(start),
+                        TweenValue::F2([sx, sy]),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
         })
-        .method("animateOffset", |_, _| Ok(Value::Null))
-        .method("animateCenter", |_, _| Ok(Value::Null))
-        .method("animateScale", |_, _| Ok(Value::Null))
-        .method("animateAngleDeg", |_, _| Ok(Value::Null))
-        .method("animateAngleRad", |_, _| Ok(Value::Null))
-        .method("setBaseClip", |_, _| Ok(Value::Null))
-        .method("resetBaseClip", |_, _| Ok(Value::Null))
-        .method("setClip", |_, _| Ok(Value::Null))
-        .method("resetClip", |_, _| Ok(Value::Null))
-        .method("convertWorldToLocal", |vm, args| {
-            let tbl = Table::new_ref();
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            tbl.borrow_mut().insert_str("x", Value::Float(x));
-            tbl.borrow_mut().insert_str("y", Value::Float(y));
-            Ok(Value::Table(tbl))
+        .method("animateZoom", {
+            let sc = s();
+            move |vm, args| {
+                let sx = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let sy = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(sx);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 4)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg
+                        .layers
+                        .get(&id)
+                        .map_or([1.0, 1.0], |n| [n.scale_x, n.scale_y]);
+                    sg.start_tween(
+                        TweenTarget::LayerScale(id),
+                        TweenValue::F2(start),
+                        TweenValue::F2([sx, sy]),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
         })
-        .method("convertLocalToWorld", |vm, args| {
-            let tbl = Table::new_ref();
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            tbl.borrow_mut().insert_str("x", Value::Float(x));
-            tbl.borrow_mut().insert_str("y", Value::Float(y));
-            Ok(Value::Table(tbl))
+        .method("animateAngleDeg", {
+            let sc = s();
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(0.0, |n| n.angle_deg);
+                    sg.start_tween(
+                        TweenTarget::LayerAngleDeg(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(deg),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("animateAngleRad", {
+            let sc = s();
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0)
+                    .to_degrees();
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(0.0, |n| n.angle_deg);
+                    sg.start_tween(
+                        TweenTarget::LayerAngleDeg(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(deg),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("animateAngle", {
+            let sc = s();
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(0.0, |n| n.angle_deg);
+                    sg.start_tween(
+                        TweenTarget::LayerAngleDeg(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(deg),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("setBaseClip", {
+            let sc = s();
+            move |vm, args| {
+                let l = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let t = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let w = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let h = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.base_clip_rect = Some([l, t, w, h]);
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("resetBaseClip", {
+            let sc = s();
+            move |vm, args| {
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.base_clip_rect = None;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setClip", {
+            let sc = s();
+            move |vm, args| {
+                let l = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let t = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let w = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let h = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.clip_rect = Some([l, t, w, h]);
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("resetClip", {
+            let sc = s();
+            move |vm, args| {
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.clip_rect = None;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("convertWorldToLocal", {
+            let sc = s();
+            move |vm, args| {
+                let wx = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let wy = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let (lx, ly) = if let Some(id) = layer_id_of(args.this(vm)) {
+                    let sg = sc.borrow();
+                    if let Some(n) = sg.layers.get(&id) {
+                        let poff = sg.layer_world_offset(n.owner_id);
+                        let dx = wx - (poff[0] + n.x);
+                        let dy = wy - (poff[1] + n.y);
+                        let rad = -n.angle_deg.to_radians();
+                        let (s, c) = rad.sin_cos();
+                        let rx = dx * c - dy * s;
+                        let ry = dx * s + dy * c;
+                        let sx = if n.scale_x.abs() > 1e-6 {
+                            n.scale_x
+                        } else {
+                            1.0
+                        };
+                        let sy = if n.scale_y.abs() > 1e-6 {
+                            n.scale_y
+                        } else {
+                            1.0
+                        };
+                        (rx / sx + n.origin_x, ry / sy + n.origin_y)
+                    } else {
+                        (wx, wy)
+                    }
+                } else {
+                    (wx, wy)
+                };
+                let tbl = Table::new_ref();
+                tbl.borrow_mut().insert_str("x", Value::Float(lx));
+                tbl.borrow_mut().insert_str("y", Value::Float(ly));
+                Ok(Value::Table(tbl))
+            }
+        })
+        .method("convertLocalToWorld", {
+            let sc = s();
+            move |vm, args| {
+                let lx = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ly = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let (wx, wy) = if let Some(id) = layer_id_of(args.this(vm)) {
+                    let sg = sc.borrow();
+                    if let Some(n) = sg.layers.get(&id) {
+                        let poff = sg.layer_world_offset(n.owner_id);
+                        let sx = (lx - n.origin_x) * n.scale_x;
+                        let sy = (ly - n.origin_y) * n.scale_y;
+                        let rad = n.angle_deg.to_radians();
+                        let (s, c) = rad.sin_cos();
+                        let rx = sx * c - sy * s;
+                        let ry = sx * s + sy * c;
+                        (poff[0] + n.x + rx, poff[1] + n.y + ry)
+                    } else {
+                        (lx, ly)
+                    }
+                } else {
+                    (lx, ly)
+                };
+                let tbl = Table::new_ref();
+                tbl.borrow_mut().insert_str("x", Value::Float(wx));
+                tbl.borrow_mut().insert_str("y", Value::Float(wy));
+                Ok(Value::Table(tbl))
+            }
         })
         .build()
 }
@@ -693,42 +1275,70 @@ fn build_layer_class(
     let s_rem = Rc::clone(&scene);
     NativeClassBuilder::derived(base)
         .method("registerMotionResource", move |vm, args| {
-            // `layer.registerMotionResource(psb_or_path, ...)` — parses real PSB chara/motion metadata!
+            // `layer.registerMotionResource(psb_or_path, ...)` parses real PSB metadata AND
+            // caches `Arc<m2_motion::MotionData>` for real playback, DrawList, and hit-testing.
             let lid = layer_id_of(args.this(vm)).unwrap_or(0);
             let arg0 = args.get_or_null(vm, 0).clone();
-            let parsed = if let Some(path) = arg0.as_str() {
+            let raw_pair: Option<(String, Arc<[u8]>)> = if let Some(path) = arg0.as_str() {
                 v_reg
                     .borrow_mut()
                     .read_file(path)
                     .ok()
-                    .and_then(|bytes| parse_motion_psb_meta(&bytes, path))
+                    .map(|bytes| (path.to_owned(), bytes))
             } else if let Some(inst) = arg0.as_instance() {
                 let g = inst.borrow();
                 if let Some(po) = g.userdata_ref::<PsbObjectData>() {
-                    parse_motion_psb_meta(&po.bytes, &po.path)
+                    Some((po.path.clone(), Arc::clone(&po.bytes)))
                 } else if let Some(pv) = g.userdata_ref::<PsbValueData>() {
-                    parse_motion_psb_meta(&pv.bytes, "<psb>")
+                    Some((String::from("<psb>"), Arc::clone(&pv.bytes)))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some(meta) = parsed {
+            if let Some((path, bytes)) = raw_pair {
+                let parsed_meta = parse_motion_psb_meta(&bytes, &path);
                 let mut sg = s_reg.borrow_mut();
-                for cname in &meta.chara_names {
-                    sg.layer_motion_resources
-                        .entry(lid)
-                        .or_default()
-                        .insert(cname.clone(), meta.clone());
-                    sg.global_motion_resources
-                        .insert(cname.clone(), meta.clone());
-                }
-                if !meta.path.is_empty() {
-                    sg.layer_motion_resources
-                        .entry(lid)
-                        .or_default()
-                        .insert(meta.path.clone(), meta.clone());
+                let parsed_data = sg.motion_cache.get_or_parse(&path, &bytes);
+                if let Some(meta) = parsed_meta {
+                    for cname in &meta.chara_names {
+                        sg.layer_motion_resources
+                            .entry(lid)
+                            .or_default()
+                            .insert(cname.clone(), meta.clone());
+                        sg.global_motion_resources
+                            .insert(cname.clone(), meta.clone());
+                        if let Some(ref mdata) = parsed_data {
+                            sg.layer_motion_data
+                                .entry(lid)
+                                .or_default()
+                                .insert(cname.clone(), (path.clone(), Arc::clone(mdata)));
+                            sg.global_motion_data
+                                .insert(cname.clone(), (path.clone(), Arc::clone(mdata)));
+                        }
+                    }
+                    if !meta.path.is_empty() {
+                        sg.layer_motion_resources
+                            .entry(lid)
+                            .or_default()
+                            .insert(meta.path.clone(), meta.clone());
+                        if let Some(ref mdata) = parsed_data {
+                            sg.layer_motion_data
+                                .entry(lid)
+                                .or_default()
+                                .insert(meta.path.clone(), (path.clone(), Arc::clone(mdata)));
+                        }
+                    }
+                } else if let Some(ref mdata) = parsed_data {
+                    for ch in &mdata.charas {
+                        sg.layer_motion_data
+                            .entry(lid)
+                            .or_default()
+                            .insert(ch.name.clone(), (path.clone(), Arc::clone(mdata)));
+                        sg.global_motion_data
+                            .insert(ch.name.clone(), (path.clone(), Arc::clone(mdata)));
+                    }
                 }
             }
             Ok(Value::Bool(true))
@@ -736,7 +1346,11 @@ fn build_layer_class(
         .method("unregisterMotionResource", move |vm, args| {
             let lid = layer_id_of(args.this(vm)).unwrap_or(0);
             if let Some(name) = args.get(vm, 0).and_then(Value::as_str) {
-                if let Some(map) = s_unreg.borrow_mut().layer_motion_resources.get_mut(&lid) {
+                let mut sg = s_unreg.borrow_mut();
+                if let Some(map) = sg.layer_motion_resources.get_mut(&lid) {
+                    map.remove(name);
+                }
+                if let Some(map) = sg.layer_motion_data.get_mut(&lid) {
                     map.remove(name);
                 }
             }
@@ -769,7 +1383,13 @@ fn build_layer_class(
             if let Some(map) = sg.layer_motion_resources.get_mut(&lid) {
                 if let Some(meta) = map.remove(&from) {
                     map.insert(to.clone(), meta.clone());
-                    sg.global_motion_resources.insert(to, meta);
+                    sg.global_motion_resources.insert(to.clone(), meta);
+                }
+            }
+            if let Some(map) = sg.layer_motion_data.get_mut(&lid) {
+                if let Some(entry) = map.remove(&from) {
+                    map.insert(to.clone(), entry.clone());
+                    sg.global_motion_data.insert(to, entry);
                 }
             }
             Ok(Value::Null)
@@ -777,7 +1397,11 @@ fn build_layer_class(
         .method("removeMotionChara", move |vm, args| {
             let lid = layer_id_of(args.this(vm)).unwrap_or(0);
             if let Some(name) = args.get(vm, 0).and_then(Value::as_str) {
-                if let Some(map) = s_rem.borrow_mut().layer_motion_resources.get_mut(&lid) {
+                let mut sg = s_rem.borrow_mut();
+                if let Some(map) = sg.layer_motion_resources.get_mut(&lid) {
+                    map.remove(name);
+                }
+                if let Some(map) = sg.layer_motion_data.get_mut(&lid) {
                     map.remove(name);
                 }
             }
@@ -844,7 +1468,7 @@ fn build_layer_class(
 fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
     let sc_ctor = Rc::clone(&scene);
     let mut al = NativeClassBuilder::derived(base).method("constructor", move |vm, args| {
-        init_layer_instance(vm, &args, &sc_ctor, LayerKind::Layer)
+        init_layer_instance(vm, &args, &sc_ctor, LayerKind::AffineLayer)
     });
     for (getter, setter, key) in [
         ("getXpos", "setXpos", "xpos"),
@@ -882,6 +1506,7 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
         } else {
             0.0
         };
+        let sc_set = Rc::clone(&scene);
         al = al
             .method(getter, move |vm, args| {
                 let v = args
@@ -904,6 +1529,27 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
                 if let Some(i) = args.this(vm).as_instance() {
                     if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
                         h.affine_mut().props.insert(key, v);
+                        if let Some(node) = sc_set.borrow_mut().layers.get_mut(&h.id) {
+                            match key {
+                                "xpos" | "left" => node.x = v,
+                                "ypos" | "top" => node.y = v,
+                                "offsetx" => node.offset_x = v,
+                                "offsety" => node.offset_y = v,
+                                "originx" | "centerx" => node.origin_x = v,
+                                "originy" | "centery" => node.origin_y = v,
+                                "zoomx" => {
+                                    let sign = if node.scale_x < 0.0 { -1.0 } else { 1.0 };
+                                    node.scale_x = sign * (v / 100.0);
+                                }
+                                "zoomy" => {
+                                    let sign = if node.scale_y < 0.0 { -1.0 } else { 1.0 };
+                                    node.scale_y = sign * (v / 100.0);
+                                }
+                                "rotate" => node.angle_deg = v,
+                                "order" => node.priority = v as i32,
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 Ok(Value::Null)
@@ -914,6 +1560,7 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
         ("getFlipy", "setFlipy", "flipy"),
         ("getAbsoluteBase", "setAbsoluteBase", "absbase"),
     ] {
+        let sc_b = Rc::clone(&scene);
         al = al
             .method(getter, move |vm, args| {
                 let b = args
@@ -933,13 +1580,35 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
                 if let Some(i) = args.this(vm).as_instance() {
                     if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
                         h.affine_mut().bools.insert(key, b);
+                        if let Some(node) = sc_b.borrow_mut().layers.get_mut(&h.id) {
+                            match key {
+                                "flipx" => {
+                                    node.scale_x = if b {
+                                        -node.scale_x.abs()
+                                    } else {
+                                        node.scale_x.abs()
+                                    };
+                                }
+                                "flipy" => {
+                                    node.scale_y = if b {
+                                        -node.scale_y.abs()
+                                    } else {
+                                        node.scale_y.abs()
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 Ok(Value::Null)
             });
     }
+    let sc_zoom = Rc::clone(&scene);
+    let sc_c1 = Rc::clone(&scene);
+    let sc_c2 = Rc::clone(&scene);
     al.method("getCalczpos", |_, _| Ok(Value::Float(0.0)))
-        .method("setZoom", |vm, args| {
+        .method("setZoom", move |vm, args| {
             let zx = args
                 .get(vm, 0)
                 .and_then(Value::to_numeric_f32)
@@ -953,6 +1622,10 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
                     let a = h.affine_mut();
                     a.props.insert("zoomx", zx);
                     a.props.insert("zoomy", zy);
+                    if let Some(node) = sc_zoom.borrow_mut().layers.get_mut(&h.id) {
+                        node.scale_x = zx / 100.0;
+                        node.scale_y = zy / 100.0;
+                    }
                 }
             }
             Ok(Value::Null)
@@ -984,164 +1657,254 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
         .method("calcMatrix", |_, _| Ok(Value::Null))
         .method("calcImageMatrix", |_, _| Ok(Value::Null))
         .method("updateAffine", |_, _| Ok(Value::Null))
-        .method("contains", |_, _| Ok(Value::Bool(false)))
-        .method("containsShape", |_, _| Ok(Value::Bool(false)))
+        .method("contains", move |vm, args| {
+            let x = args
+                .get(vm, 0)
+                .and_then(Value::to_numeric_f32)
+                .unwrap_or(0.0);
+            let y = args
+                .get(vm, 1)
+                .and_then(Value::to_numeric_f32)
+                .unwrap_or(0.0);
+            let hit = layer_id_of(args.this(vm))
+                .is_some_and(|id| layer_contains_point(&sc_c1.borrow(), id, x, y));
+            Ok(Value::Bool(hit))
+        })
+        .method("containsShape", move |vm, args| {
+            let x = args
+                .get(vm, 0)
+                .and_then(Value::to_numeric_f32)
+                .unwrap_or(0.0);
+            let y = args
+                .get(vm, 1)
+                .and_then(Value::to_numeric_f32)
+                .unwrap_or(0.0);
+            let hit = layer_id_of(args.this(vm))
+                .is_some_and(|id| layer_contains_point(&sc_c2.borrow(), id, x, y));
+            Ok(Value::Bool(hit))
+        })
         .build()
 }
 
 fn build_layer_view_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
-    let sc = Rc::clone(&scene);
+    let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
-        .method("constructor", move |vm, args| {
-            init_layer_instance(vm, &args, &sc, LayerKind::LayerView)
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::LayerView)
         })
-        .method("setCoord", |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setCoord", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_x = x;
                     h.offset_y = y;
-                }
+                    n.x = x;
+                    n.y = y;
+                    n.offset_x = x;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("setLeft", |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setLeft", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_x = x;
-                }
+                    n.x = x;
+                    n.offset_x = x;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getLeft", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_x))
-                    .unwrap_or(0.0),
-            ))
+        .method("getLeft", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.x,
+                    0.0,
+                )))
+            }
         })
-        .method("setTop", |vm, args| {
-            let y = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setTop", {
+            let sc = s();
+            move |vm, args| {
+                let y = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_y = y;
-                }
+                    n.y = y;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getTop", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_y))
-                    .unwrap_or(0.0),
-            ))
+        .method("getTop", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.y,
+                    0.0,
+                )))
+            }
         })
         .method("setRight", |_, _| Ok(Value::Null))
-        .method("getRight", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.offset_x + h.width)
-                    })
-                    .unwrap_or(1920.0),
-            ))
+        .method("getRight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.x + n.width,
+                    1920.0,
+                )))
+            }
         })
         .method("setBottom", |_, _| Ok(Value::Null))
-        .method("getBottom", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.offset_y + h.height)
-                    })
-                    .unwrap_or(1080.0),
-            ))
+        .method("getBottom", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.y + n.height,
+                    1080.0,
+                )))
+            }
         })
-        .method("setSize", |vm, args| {
-            let w = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1920.0);
-            let h = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1080.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(hdl) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setSize", {
+            let sc = s();
+            move |vm, args| {
+                let w = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1920.0);
+                let h = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1080.0);
+                with_layer_mut(vm, args.this(vm), &sc, |hdl, n| {
                     hdl.width = w;
                     hdl.height = h;
-                }
+                    n.width = w;
+                    n.height = h;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("setWidth", |vm, args| {
-            let w = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1920.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(hdl) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setWidth", {
+            let sc = s();
+            move |vm, args| {
+                let w = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1920.0);
+                with_layer_mut(vm, args.this(vm), &sc, |hdl, n| {
                     hdl.width = w;
-                }
+                    n.width = w;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getWidth", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.width))
-                    .unwrap_or(1920.0),
-            ))
+        .method("getWidth", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.width,
+                    1920.0,
+                )))
+            }
         })
-        .method("setHeight", |vm, args| {
-            let h = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1080.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(hdl) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setHeight", {
+            let sc = s();
+            move |vm, args| {
+                let h = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1080.0);
+                with_layer_mut(vm, args.this(vm), &sc, |hdl, n| {
                     hdl.height = h;
-                }
+                    n.height = h;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getHeight", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.height))
-                    .unwrap_or(1080.0),
-            ))
+        .method("getHeight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.height,
+                    1080.0,
+                )))
+            }
         })
-        .method("animateCoord", |_, _| Ok(Value::Null))
+        .method("animateCoord", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 4)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or([0.0, 0.0], |n| [n.x, n.y]);
+                    sg.start_tween(
+                        TweenTarget::LayerCoord(id),
+                        TweenValue::F2(start),
+                        TweenValue::F2([x, y]),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
         .build()
 }
 
 fn build_screen_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
     let sc_ctor = Rc::clone(&scene);
     let sc_bounds = Rc::clone(&scene);
+    let sc_vis = Rc::clone(&scene);
+    let sc_gvis = Rc::clone(&scene);
+    let sc_bg = Rc::clone(&scene);
     NativeClassBuilder::new()
         .method("constructor", move |vm, args| {
             let mut sg = sc_ctor.borrow_mut();
@@ -1165,13 +1928,13 @@ fn build_screen_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
             Ok(Value::Null)
         })
         .method("getBounds", move |vm, args| {
-            let (w, h) = args
-                .this(vm)
-                .as_instance()
-                .and_then(|i| {
-                    i.borrow()
-                        .userdata_ref::<LayerHandle>()
-                        .map(|hdl| (hdl.width as i32, hdl.height as i32))
+            let (w, h) = layer_id_of(args.this(vm))
+                .and_then(|id| {
+                    sc_bounds
+                        .borrow()
+                        .layers
+                        .get(&id)
+                        .map(|n| (n.width as i32, n.height as i32))
                 })
                 .unwrap_or_else(|| {
                     let sg = sc_bounds.borrow();
@@ -1189,24 +1952,31 @@ fn build_screen_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
             }
             Ok(Value::Table(tbl))
         })
-        .method("setVisible", |vm, args| {
+        .method("setVisible", move |vm, args| {
             let b = args.bool(vm, 0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
-                    h.visible = b;
-                }
-            }
+            with_layer_mut(vm, args.this(vm), &sc_vis, |h, n| {
+                h.visible = b;
+                n.visible = b;
+            });
             Ok(Value::Null)
         })
-        .method("getVisible", |vm, args| {
-            Ok(Value::Bool(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.visible))
-                    .unwrap_or(true),
-            ))
+        .method("getVisible", move |vm, args| {
+            Ok(Value::Bool(read_layer_bool(
+                args.this(vm),
+                &sc_gvis,
+                |n| n.visible,
+                true,
+            )))
         })
-        .method("setBackgroundColor", |_, _| Ok(Value::Null))
+        .method("setBackgroundColor", move |vm, args| {
+            let c = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0) as u32;
+            with_layer_mut(vm, args.this(vm), &sc_bg, |h, n| {
+                h.color = c;
+                n.color = c;
+                n.fill_color = Some(c);
+            });
+            Ok(Value::Null)
+        })
         .build()
 }
 
@@ -1341,75 +2111,146 @@ fn build_image_class(vfs: Rc<RefCell<Vfs>>) -> ClassRef {
         .build()
 }
 
+fn attach_image_meta_from_args(
+    vm: &Vm,
+    args: &m2_squirrel::NativeArgs,
+    scene: &Rc<RefCell<SceneGraph>>,
+) {
+    let dims = (0..args.len()).find_map(|i| {
+        let img = args.get(vm, i)?.as_instance()?;
+        img.borrow()
+            .userdata_ref::<ImageMeta>()
+            .map(|m| (m.width as f32, m.height as f32, m.path.clone()))
+    });
+    if let Some((w, h, p)) = dims {
+        with_layer_mut(vm, args.this(vm), scene, |hdl, node| {
+            hdl.width = w;
+            hdl.height = h;
+            hdl.resource_path = Some(p.clone());
+            node.width = w;
+            node.height = h;
+            node.resource_path = Some(p);
+        });
+    }
+}
+
 fn build_picture_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
-    let sc = Rc::clone(&scene);
+    let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
-        .method("constructor", move |vm, args| {
-            init_layer_instance(vm, &args, &sc, LayerKind::Picture)?;
-            if let Some(img) = args.get(vm, 0).and_then(Value::as_instance).cloned() {
-                let dims = img
-                    .borrow()
-                    .userdata_ref::<ImageMeta>()
-                    .map(|m| (m.width as f32, m.height as f32, m.path.clone()));
-                if let (Some((w, h, p)), Some(this_i)) =
-                    (dims, args.this(vm).as_instance().cloned())
-                {
-                    if let Some(hdl) = this_i.borrow_mut().userdata_mut::<LayerHandle>() {
-                        hdl.width = w;
-                        hdl.height = h;
-                        hdl.resource_path = Some(p);
-                    }
-                }
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| {
+                init_layer_instance(vm, &args, &sc, LayerKind::Picture)?;
+                attach_image_meta_from_args(vm, &args, &sc);
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getWidth", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.width as i32)
-                    })
-                    .unwrap_or(1920),
-            ))
+        .method("getWidth", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.width, 1920.0) as i32,
+                ))
+            }
         })
-        .method("getHeight", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.height as i32)
-                    })
-                    .unwrap_or(1080),
-            ))
+        .method("getHeight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.height, 1080.0) as i32,
+                ))
+            }
         })
-        .method("setOpacity", |vm, args| {
-            let o = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let o = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.opacity = o;
-                }
+                    n.opacity = o;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getOpacity", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.opacity))
-                    .unwrap_or(1.0),
-            ))
+        .method("getOpacity", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.opacity,
+                    1.0,
+                )))
+            }
         })
-        .method("animateOpacity", |_, _| Ok(Value::Null))
-        .method("clearImageRange", |_, _| Ok(Value::Null))
-        .method("assignImageRange", |_, _| Ok(Value::Null))
+        .method("animateOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(1.0, |n| n.opacity);
+                    sg.start_tween(
+                        TweenTarget::LayerOpacity(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("clearImageRange", {
+            let sc = s();
+            move |vm, args| {
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.src_rect = None;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("assignImageRange", {
+            let sc = s();
+            move |vm, args| {
+                let l = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let t = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let w = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let h = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.src_rect = Some([l, t, w, h]);
+                });
+                Ok(Value::Null)
+            }
+        })
         .method("registerVertexModulator", |_, _| Ok(Value::Null))
         .method("unregisterVertexModulator", |_, _| Ok(Value::Null))
         .method("setMeshSize", |_, _| Ok(Value::Null))
@@ -1418,141 +2259,267 @@ fn build_picture_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassR
 }
 
 fn build_layer_picture_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
-    let sc = Rc::clone(&scene);
+    let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
-        .method("constructor", move |vm, args| {
-            init_layer_instance(vm, &args, &sc, LayerKind::LayerPicture)
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| {
+                init_layer_instance(vm, &args, &sc, LayerKind::LayerPicture)?;
+                attach_image_meta_from_args(vm, &args, &sc);
+                Ok(Value::Null)
+            }
         })
-        .method("setRot", |_, _| Ok(Value::Null))
-        .method("setPrimaryScale", |_, _| Ok(Value::Null))
-        .method("setCoord", |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setRot", {
+            let sc = s();
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setPrimaryScale", {
+            let sc = s();
+            move |vm, args| {
+                let s = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = s;
+                    h.scale_y = s;
+                    n.scale_x = s;
+                    n.scale_y = s;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setCoord", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_x = x;
                     h.offset_y = y;
-                }
+                    n.x = x;
+                    n.y = y;
+                    n.offset_x = x;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("setLeft", |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setLeft", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_x = x;
-                }
+                    n.x = x;
+                    n.offset_x = x;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getLeft", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_x))
-                    .unwrap_or(0.0),
-            ))
+        .method("getLeft", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.x,
+                    0.0,
+                )))
+            }
         })
-        .method("setTop", |vm, args| {
-            let y = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setTop", {
+            let sc = s();
+            move |vm, args| {
+                let y = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_y = y;
-                }
+                    n.y = y;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getTop", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_y))
-                    .unwrap_or(0.0),
-            ))
+        .method("getTop", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.y,
+                    0.0,
+                )))
+            }
         })
-        .method("getWidth", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.width as i32)
-                    })
-                    .unwrap_or(1920),
-            ))
+        .method("getWidth", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.width, 1920.0) as i32,
+                ))
+            }
         })
-        .method("getHeight", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.height as i32)
-                    })
-                    .unwrap_or(1080),
-            ))
+        .method("getHeight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.height, 1080.0) as i32,
+                ))
+            }
         })
-        .method("setOpacity", |vm, args| {
-            let o = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let o = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.opacity = o;
-                }
+                    n.opacity = o;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getOpacity", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.opacity))
-                    .unwrap_or(1.0),
-            ))
+        .method("getOpacity", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.opacity,
+                    1.0,
+                )))
+            }
         })
-        .method("setBlendMode", |vm, args| {
-            let m = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("animateOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(1.0, |n| n.opacity);
+                    sg.start_tween(
+                        TweenTarget::LayerOpacity(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("setBlendMode", {
+            let sc = s();
+            move |vm, args| {
+                let m = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.blend_mode = m;
-                }
+                    n.blend_mode = m;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getBlendMode", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.blend_mode)
-                    })
-                    .unwrap_or(0),
-            ))
+        .method("getBlendMode", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(read_layer_i32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.blend_mode,
+                    0,
+                )))
+            }
         })
         .method("setMeshSize", |_, _| Ok(Value::Null))
         .method("registerVertexModulator", |_, _| Ok(Value::Null))
         .method("unregisterVertexModulator", |_, _| Ok(Value::Null))
-        .method("clearImageRange", |_, _| Ok(Value::Null))
-        .method("assignImageRange", |_, _| Ok(Value::Null))
-        .method("contains", |_, _| Ok(Value::Bool(false)))
+        .method("clearImageRange", {
+            let sc = s();
+            move |vm, args| {
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.src_rect = None;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("assignImageRange", {
+            let sc = s();
+            move |vm, args| {
+                let l = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let t = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let w = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let h = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
+                    n.src_rect = Some([l, t, w, h]);
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("contains", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let hit = layer_id_of(args.this(vm))
+                    .is_some_and(|id| layer_contains_point(&sc.borrow(), id, x, y));
+                Ok(Value::Bool(hit))
+            }
+        })
         .build()
 }
 
@@ -1752,261 +2719,577 @@ fn build_raw_image_class(psb_classes: PsbClasses) -> ClassRef {
 }
 
 fn build_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
-    let sc = Rc::clone(&scene);
+    let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
-        .method("constructor", move |vm, args| {
-            init_layer_instance(vm, &args, &sc, LayerKind::RawTex)
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::RawTex)
         })
-        .method("getWidth", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.width as i32)
-                    })
-                    .unwrap_or(256),
-            ))
-        })
-        .method("getHeight", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.height as i32)
-                    })
-                    .unwrap_or(256),
-            ))
-        })
-        .method("setOpacity", |vm, args| {
-            let o = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
-                    h.opacity = o;
-                }
+        .method("getWidth", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.width, 256.0) as i32,
+                ))
             }
-            Ok(Value::Null)
         })
-        .method("getOpacity", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.opacity))
-                    .unwrap_or(1.0),
-            ))
+        .method("getHeight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.height, 256.0) as i32,
+                ))
+            }
+        })
+        .method("setOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let o = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.opacity = o;
+                    n.opacity = o;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getOpacity", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.opacity,
+                    1.0,
+                )))
+            }
         })
         .method("restore", |_, _| Ok(Value::Bool(true)))
         .method("restoreBackground", |_, _| Ok(Value::Bool(true)))
         .method("getRunning", |_, _| Ok(Value::Bool(false)))
-        .method("animateOpacity", |_, _| Ok(Value::Null))
-        .method("animateColor", |_, _| Ok(Value::Null))
-        .method("setColor", |vm, args| {
-            let c = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_i32)
-                .unwrap_or(-1) as u32;
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
-                    h.color = c;
+        .method("animateOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(1.0, |n| n.opacity);
+                    sg.start_tween(
+                        TweenTarget::LayerOpacity(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
                 }
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
+        })
+        .method("animateColor", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_i32)
+                    .unwrap_or(-1) as u32;
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(0xFFFF_FFFF, |n| n.color);
+                    sg.start_tween(
+                        TweenTarget::LayerColor(id),
+                        TweenValue::Color(start),
+                        TweenValue::Color(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("setColor", {
+            let sc = s();
+            move |vm, args| {
+                let c = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_i32)
+                    .unwrap_or(-1) as u32;
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.color = c;
+                    n.color = c;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getColor", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(read_layer_i32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.color as i32,
+                    -1,
+                )))
+            }
         })
         .build()
 }
 
-fn build_fill_rect_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
-    let sc = Rc::clone(&scene);
+fn build_layer_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
+    let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
-        .method("constructor", move |vm, args| {
-            init_layer_instance(vm, &args, &sc, LayerKind::FillRect)
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::LayerRawTex)
         })
-        .method("setRot", |_, _| Ok(Value::Null))
-        .method("setPrimaryScale", |_, _| Ok(Value::Null))
-        .method("setCoord", |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setRot", {
+            let sc = s();
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setPrimaryScale", {
+            let sc = s();
+            move |vm, args| {
+                let s = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = s;
+                    h.scale_y = s;
+                    n.scale_x = s;
+                    n.scale_y = s;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setCoord", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_x = x;
                     h.offset_y = y;
-                }
+                    n.x = x;
+                    n.y = y;
+                    n.offset_x = x;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("setLeft", |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setLeft", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_x = x;
-                }
+                    n.x = x;
+                    n.offset_x = x;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getLeft", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_x))
-                    .unwrap_or(0.0),
-            ))
+        .method("getLeft", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.x,
+                    0.0,
+                )))
+            }
         })
-        .method("setTop", |vm, args| {
-            let y = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setTop", {
+            let sc = s();
+            move |vm, args| {
+                let y = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.offset_y = y;
-                }
+                    n.y = y;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getTop", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.offset_y))
-                    .unwrap_or(0.0),
-            ))
+        .method("getTop", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.y,
+                    0.0,
+                )))
+            }
         })
-        .method("setSize", |vm, args| {
-            let w = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let h = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(hdl) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("generateNoise", |_, _| Ok(Value::Null))
+        .method("drawBlend2D", |_, _| Ok(Value::Null))
+        .build()
+}
+
+fn build_fill_rect_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
+    let s = || Rc::clone(&scene);
+    NativeClassBuilder::derived(base)
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::FillRect)
+        })
+        .method("setRot", {
+            let sc = s();
+            move |vm, args| {
+                let deg = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.angle_deg = deg;
+                    n.angle_deg = deg;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setPrimaryScale", {
+            let sc = s();
+            move |vm, args| {
+                let s = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.scale_x = s;
+                    h.scale_y = s;
+                    n.scale_x = s;
+                    n.scale_y = s;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setCoord", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let y = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.offset_x = x;
+                    h.offset_y = y;
+                    n.x = x;
+                    n.y = y;
+                    n.offset_x = x;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("setLeft", {
+            let sc = s();
+            move |vm, args| {
+                let x = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.offset_x = x;
+                    n.x = x;
+                    n.offset_x = x;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getLeft", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.x,
+                    0.0,
+                )))
+            }
+        })
+        .method("setTop", {
+            let sc = s();
+            move |vm, args| {
+                let y = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.offset_y = y;
+                    n.y = y;
+                    n.offset_y = y;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getTop", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.y,
+                    0.0,
+                )))
+            }
+        })
+        .method("setSize", {
+            let sc = s();
+            move |vm, args| {
+                let w = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let h = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |hdl, n| {
                     hdl.width = w;
                     hdl.height = h;
-                }
+                    n.width = w;
+                    n.height = h;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("setWidth", |vm, args| {
-            let w = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(hdl) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setWidth", {
+            let sc = s();
+            move |vm, args| {
+                let w = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |hdl, n| {
                     hdl.width = w;
-                }
+                    n.width = w;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getWidth", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.width))
-                    .unwrap_or(0.0),
-            ))
+        .method("getWidth", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.width,
+                    0.0,
+                )))
+            }
         })
-        .method("setHeight", |vm, args| {
-            let h = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(hdl) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setHeight", {
+            let sc = s();
+            move |vm, args| {
+                let h = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                with_layer_mut(vm, args.this(vm), &sc, |hdl, n| {
                     hdl.height = h;
-                }
+                    n.height = h;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getHeight", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.height))
-                    .unwrap_or(0.0),
-            ))
+        .method("getHeight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.height,
+                    0.0,
+                )))
+            }
         })
-        .method("setColor", |vm, args| {
-            let c = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_i32)
-                .unwrap_or(-1) as u32;
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setColor", {
+            let sc = s();
+            move |vm, args| {
+                let c = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_i32)
+                    .unwrap_or(-1) as u32;
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.color = c;
-                }
+                    n.color = c;
+                    n.fill_color = Some(c);
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getColor", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.color as i32)
-                    })
-                    .unwrap_or(-1),
-            ))
+        .method("getColor", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(read_layer_i32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.color as i32,
+                    -1,
+                )))
+            }
         })
-        .method("setOpacity", |vm, args| {
-            let o = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("setOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let o = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.opacity = o;
-                }
+                    n.opacity = o;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getOpacity", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.opacity))
-                    .unwrap_or(1.0),
-            ))
+        .method("getOpacity", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.opacity,
+                    1.0,
+                )))
+            }
         })
-        .method("setBlendMode", |vm, args| {
-            let m = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+        .method("animateOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(1.0, |n| n.opacity);
+                    sg.start_tween(
+                        TweenTarget::LayerOpacity(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("animateColor", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_i32)
+                    .unwrap_or(-1) as u32;
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(0xFFFF_FFFF, |n| n.color);
+                    sg.start_tween(
+                        TweenTarget::LayerColor(id),
+                        TweenValue::Color(start),
+                        TweenValue::Color(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
+        .method("setBlendMode", {
+            let sc = s();
+            move |vm, args| {
+                let m = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
                     h.blend_mode = m;
-                }
+                    n.blend_mode = m;
+                });
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         })
-        .method("getBlendMode", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.blend_mode)
-                    })
-                    .unwrap_or(0),
-            ))
+        .method("getBlendMode", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(read_layer_i32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.blend_mode,
+                    0,
+                )))
+            }
         })
         .build()
 }
@@ -2055,54 +3338,52 @@ fn build_capture_class(layer_base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
 }
 
 fn build_captured_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
-    let sc = Rc::clone(&scene);
+    let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
-        .method("constructor", move |vm, args| {
-            init_layer_instance(vm, &args, &sc, LayerKind::Captured)
+        .method("constructor", {
+            let sc = s();
+            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::Captured)
         })
-        .method("getWidth", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.width as i32)
-                    })
-                    .unwrap_or(1920),
-            ))
-        })
-        .method("getHeight", |vm, args| {
-            Ok(Value::Int(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| {
-                        i.borrow()
-                            .userdata_ref::<LayerHandle>()
-                            .map(|h| h.height as i32)
-                    })
-                    .unwrap_or(1080),
-            ))
-        })
-        .method("setOpacity", |vm, args| {
-            let o = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(1.0);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
-                    h.opacity = o;
-                }
+        .method("getWidth", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.width, 1920.0) as i32,
+                ))
             }
-            Ok(Value::Null)
         })
-        .method("getOpacity", |vm, args| {
-            Ok(Value::Float(
-                args.this(vm)
-                    .as_instance()
-                    .and_then(|i| i.borrow().userdata_ref::<LayerHandle>().map(|h| h.opacity))
-                    .unwrap_or(1.0),
-            ))
+        .method("getHeight", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Int(
+                    read_layer_f32(args.this(vm), &sc, |n| n.height, 1080.0) as i32,
+                ))
+            }
+        })
+        .method("setOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let o = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
+                    h.opacity = o;
+                    n.opacity = o;
+                });
+                Ok(Value::Null)
+            }
+        })
+        .method("getOpacity", {
+            let sc = s();
+            move |vm, args| {
+                Ok(Value::Float(read_layer_f32(
+                    args.this(vm),
+                    &sc,
+                    |n| n.opacity,
+                    1.0,
+                )))
+            }
         })
         .method("setOpacityMap", |_, _| Ok(Value::Null))
         .method("setOpacityMapRaw", |_, _| Ok(Value::Null))
@@ -2110,7 +3391,37 @@ fn build_captured_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Class
         .method("setOpacityMapSmoothing", |_, _| Ok(Value::Null))
         .method("getOpacityMapSmoothing", |_, _| Ok(Value::Bool(true)))
         .method("setOpacityMapRepeat", |_, _| Ok(Value::Null))
-        .method("animateOpacity", |_, _| Ok(Value::Null))
+        .method("animateOpacity", {
+            let sc = s();
+            move |vm, args| {
+                let target = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let delay = args
+                    .get(vm, 3)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    let mut sg = sc.borrow_mut();
+                    let start = sg.layers.get(&id).map_or(1.0, |n| n.opacity);
+                    sg.start_tween(
+                        TweenTarget::LayerOpacity(id),
+                        TweenValue::F1(start),
+                        TweenValue::F1(target),
+                        ticks,
+                        delay,
+                        accel,
+                    );
+                }
+                Ok(Value::Null)
+            }
+        })
         .build()
 }
 

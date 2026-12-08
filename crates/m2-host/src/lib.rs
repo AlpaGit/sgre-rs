@@ -1,17 +1,23 @@
 //! Portable headless M2LIB / E-mote / Squirrel 2.2.4 host runtime (`m2-host`).
 //!
-//! Bridges [`m2_archive`] and [`m2_squirrel`] to execute real M2LIB visual novel scripts
-//! (targeting STEINS;GATE RE:BOOT / `SGRE`) across desktop PC, WebAssembly (`wasm32-unknown-unknown`),
-//! and Android (`aarch64-linux-android`) with zero GPU (`wgpu`) dependency.
+//! Bridges [`m2_archive`], [`m2_media`], [`m2_motion`], and [`m2_squirrel`] to execute real M2LIB
+//! visual novel scripts (targeting STEINS;GATE RE:BOOT / `SGRE`) across desktop PC, WebAssembly
+//! (`wasm32-unknown-unknown`), and Android (`aarch64-linux-android`) with zero GPU (`wgpu`)
+//! dependency.
 //!
 //! # Architecture
 //! - [`vfs`]: Virtual filesystem over `*_info.psb.m` / `*_body.bin` archives via [`ArchiveProvider`]
-//!   with zero-copy `Arc<[u8]>` sharing and bounded caching.
+//!   with zero-copy `Arc<[u8]>` sharing, bounded caching, and seekable streaming for loose files.
 //! - [`psb_bridge`]: Zero-copy `PSBObject`, `PSBValue`, `PSBFile`, `Binary`, and `convertPSBValue`.
 //! - [`eval`]: Lightweight Squirrel expression evaluator for `@ ...` strings in `config/init.psb`.
 //! - [`scheduler`]: Cooperative `Thread` / `fork` / `exec` / `wait` / `notify` / `system` runtime.
 //! - [`backup`]: Binary `Struct` / `StructValue` / `StructRaw` and `BackupManager` / `BackupSegment`
 //!   backed by portable [`SaveStore`].
+//! - [`tween`]: Real 60 Hz time-based tween animation engine (`animateOffset`, `animateOpacity`,
+//!   `animateCoord`, `animateZoom`, `animateAngleDeg`, `animateColor`, `animateVariable`, etc.).
+//! - [`motion_runtime`]: Bounded `Arc<m2_motion::MotionData>` cache, `MotionLayerSetter` overrides,
+//!   real `MotionPlayer` hit-testing (`contains`/`containsArea`), and `DrawList` evaluation.
+//! - [`font_metrics`]: Real `m2-media::font` bitmap & OTF/TTF font metrics and M2LIB ruby/text layout.
 //! - [`scene`]: GPU-independent [`SceneGraph`] and [`SceneSnapshot`] recording layers, motions,
 //!   E-mote rigs, text/dialogue, audio, video, and inputs.
 //! - [`native`]: M2LIB native classes and globals verified against `sgre_steam.exe`.
@@ -19,28 +25,37 @@
 pub mod backup;
 pub mod error;
 pub mod eval;
+pub mod font_metrics;
+pub mod motion_runtime;
 pub mod native;
 pub mod psb_bridge;
 pub mod scene;
 pub mod scheduler;
+pub mod tween;
 pub mod vfs;
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use m2_squirrel::{Value, Vm};
 
 pub use crate::backup::{MemorySaveStore, SaveStore};
 pub use crate::error::{HostError, Result};
+pub use crate::font_metrics::{
+    FontRegistry, TextAlign, TextLayoutParams, TextLayoutResult, TextRun,
+};
+pub use crate::motion_runtime::{EvaluatedLayerState, MotionDataCache, MotionLayerOverride};
 pub use crate::scene::{
     EmoteNode, FrameInput, HostEvent, LayerKind, LayerNode, MotionNode, MovieNode, SceneGraph,
-    SceneSnapshot, SoundVoice, TextNode, key,
+    SceneSnapshot, SoundCommand, SoundVoice, TextNode, key,
 };
 pub use crate::scheduler::{Scheduler, THREAD_DEFAULT_PRIORITY, ThreadId, ThreadStatus};
+pub use crate::tween::{ActiveTween, TweenManager, TweenTarget, TweenValue};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::vfs::FsArchiveProvider;
 pub use crate::vfs::{
-    ArchiveProvider, MemoryArchiveProvider, MountInfo, MountedArchiveSource, Vfs,
+    ArchiveProvider, MemoryArchiveProvider, MountInfo, MountedArchiveSource, ReadSeek, Vfs,
 };
 
 /// Nominal frame duration in milliseconds at 60 Hz (`sgre_steam.exe` `0x14023bce0`).
@@ -63,8 +78,12 @@ pub struct HostConfig {
     /// and `proton/voice` using pure MS-ADPCM/PCM audio).
     pub steam_os: bool,
     /// Synthetic movie duration in milliseconds for headless playback (default `100.0` ms,
-    /// about 6 frames at 60 Hz, so scripts awaiting movie completion progress cleanly).
+    /// about 6 frames at 60 Hz, so scripts awaiting movie completion progress cleanly when
+    /// `external_movie_clock` is `false`).
     pub headless_movie_duration_ms: f64,
+    /// When `true`, movie playback clocks are driven externally by a real WebM decoder calling
+    /// [`Host::sync_movie_state`] instead of the synthetic headless timer (default `false`).
+    pub external_movie_clock: bool,
     /// Optional command-line arguments passed to `script/main.nut`.
     pub script_args: Vec<String>,
     /// Optional cache size limit in bytes for the VFS (default `64 MiB`).
@@ -81,6 +100,7 @@ impl HostConfig {
             language: String::from("en"),
             steam_os: true,
             headless_movie_duration_ms: 100.0,
+            external_movie_clock: false,
             script_args: Vec::new(),
             vfs_cache_limit_bytes: crate::vfs::DEFAULT_CACHE_LIMIT_BYTES,
         }
@@ -119,6 +139,7 @@ impl Host {
             config.steam_os,
         );
         scene_inner.headless_movie_duration_ms = config.headless_movie_duration_ms;
+        scene_inner.external_movie_clock = config.external_movie_clock;
         let scene = Rc::new(RefCell::new(scene_inner));
 
         let scheduler = Rc::new(RefCell::new(Scheduler::new()));
@@ -206,8 +227,8 @@ impl Host {
 
     /// Advances the host runtime by one 60 Hz frame with the supplied user [`FrameInput`].
     ///
-    /// Updates edge-triggered input state, advances playing motions and headless movies,
-    /// ticks the cooperative Squirrel thread scheduler, and returns a [`SceneSnapshot`].
+    /// Updates edge-triggered input state, advances tweens, playing motions, E-motes, and headless
+    /// movies, ticks the cooperative Squirrel thread scheduler, and returns a [`SceneSnapshot`].
     ///
     /// # Errors
     /// Returns an error if the Squirrel VM encounters an unrecoverable host failure.
@@ -224,6 +245,68 @@ impl Host {
     /// Returns a snapshot of the current headless scene graph without advancing a frame.
     pub fn snapshot(&self) -> SceneSnapshot {
         self.scene.borrow().snapshot()
+    }
+
+    /// Reads a virtual file from the mounted VFS into a shared immutable [`Arc<[u8]>`].
+    ///
+    /// # Errors
+    /// Returns [`HostError::FileNotFound`] if the file does not exist in any mounted archive or
+    /// loose data directory.
+    pub fn read_vfs_file(&self, path: &str) -> Result<Arc<[u8]>> {
+        self.vfs.borrow_mut().read_file(path)
+    }
+
+    /// Opens a loose (unarchived) file relative to the data root as a portable seekable stream
+    /// (such as `movie/*.webm`), returning `Ok(None)` if absent.
+    ///
+    /// # Errors
+    /// Returns an error on unexpected I/O failure.
+    pub fn open_raw_stream(&self, rel_path: &str) -> Result<Option<Box<dyn ReadSeek>>> {
+        self.vfs.borrow().open_raw_stream(rel_path)
+    }
+
+    /// Returns the local filesystem data root directory if backed by [`FsArchiveProvider`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn archive_root(&self) -> Option<std::path::PathBuf> {
+        self.vfs
+            .borrow()
+            .archive_root()
+            .map(std::path::Path::to_path_buf)
+    }
+
+    /// Drains all queued audio commands emitted by `Sound` since the previous call so `m2-audio`
+    /// consumes each command exactly once.
+    pub fn drain_sound_commands(&mut self) -> Vec<SoundCommand> {
+        self.scene.borrow_mut().drain_sound_commands()
+    }
+
+    /// Drains all discrete [`HostEvent`]s emitted since the previous call.
+    pub fn drain_events(&mut self) -> Vec<HostEvent> {
+        self.scene.borrow_mut().drain_events()
+    }
+
+    /// Feeds real external WebM playback state back into [`SceneGraph::movies`].
+    pub fn sync_movie_state(
+        &mut self,
+        id: u64,
+        elapsed_ms: f64,
+        duration_ms: f64,
+        playing: bool,
+        finished: bool,
+    ) {
+        self.scene
+            .borrow_mut()
+            .sync_movie_state(id, elapsed_ms, duration_ms, playing, finished);
+    }
+
+    /// Feeds real-time voice RMS amplitude (`0.0..=1.0`) from `m2-audio` for a voice handle.
+    pub fn set_voice_level(&mut self, handle: i32, rms: f32) {
+        self.scene.borrow_mut().set_voice_level(handle, rms);
+    }
+
+    /// Feeds real-time lip-sync RMS amplitude (`0.0..=1.0`) into active E-mote characters.
+    pub fn set_lip_sync_level(&mut self, rms: f32) {
+        self.scene.borrow_mut().set_lip_sync_level(rms);
     }
 
     /// Returns the number of active (non-finished) cooperative Squirrel threads.
@@ -284,6 +367,11 @@ impl Host {
     /// Provides shared access to the headless [`SceneGraph`].
     pub fn scene(&self) -> &Rc<RefCell<SceneGraph>> {
         &self.scene
+    }
+
+    /// Provides mutable borrowed access to the headless [`SceneGraph`].
+    pub fn scene_mut(&mut self) -> RefMut<'_, SceneGraph> {
+        self.scene.borrow_mut()
     }
 
     /// Provides shared access to the [`SaveStore`].
