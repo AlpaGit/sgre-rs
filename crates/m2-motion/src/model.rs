@@ -762,6 +762,512 @@ pub struct VelvetyInventory {
     pub sync_count: u16,
 }
 
+/// Inclusive loop and track range companion to [`EmoteTimelineDef`] (`sub_1402c54a0`).
+///
+/// Stored 1-to-1 with [`EmoteMetadata::timelines`] inside [`EmoteDynamics::timeline_spans`].
+#[derive(Debug)]
+pub struct EmoteTimelineSpan {
+    /// Loop restart frame (`loopBegin`, `< 0.0` when non-looping).
+    pub loop_begin: f32,
+    /// Loop end frame (`loopEnd`, `<= loop_begin` when non-looping).
+    pub loop_end: f32,
+    /// Range of [`EmoteTimelineTrack`] entries in [`EmoteDynamics::timeline_tracks`].
+    pub tracks: RangeU32,
+    /// Label normalized with fullwidth ASCII folded to halfwidth (`sub_1402d32f0`).
+    pub normalized_label: String,
+}
+
+/// One variable track inside an E-mote timeline (`timelineControl[i].variableList[j]`).
+#[derive(Debug)]
+pub struct EmoteTimelineTrack {
+    /// Target E-mote variable name (e.g. `"head_LR"`, `"face_eye_open"`, `"face_mouth"`).
+    pub label: String,
+    /// Range of [`EmoteTimelineKeyframe`] entries in [`EmoteDynamics::timeline_keyframes`].
+    pub keyframes: RangeU32,
+}
+
+/// One keyframe on an [`EmoteTimelineTrack`] (`sub_1402c54a0`).
+///
+/// `Copy` because all fields are compact scalars.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct EmoteTimelineKeyframe {
+    /// Timestamp in 60 Hz frame units.
+    pub time: f32,
+    /// `true` when raw `frame.type == 0` (empty/release keyframe).
+    pub empty: bool,
+    /// Target variable value (`content.value`).
+    pub value: f32,
+    /// E-mote easing parameter (`content.easing`, evaluated by `sub_14053ba60`).
+    pub easing: f32,
+}
+
+/// Mapping mode for an E-mote 2D variable clamp (`clampControl[i].type`, `sub_1402ce4b0`).
+///
+/// `Copy` because it is a compact enum.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum ClampType {
+    /// `0`: Smooth square-to-disk mapping preserving diagonal corners smoothly.
+    SmoothSquareToDisk,
+    /// `1`: Hard radial disk clamp (`r > 1 => (x, y) /= r`).
+    RadialDisk,
+    /// Unknown clamp mode preserved verbatim.
+    Unknown(i32),
+}
+
+impl ClampType {
+    /// Converts a raw `clampControl.type` integer into [`ClampType`].
+    #[inline]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::SmoothSquareToDisk,
+            1 => Self::RadialDisk,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// Paired LR/UD 2D variable clamp (`metadata.clampControl`, `sub_1402c2f90`, `sub_1402ce4b0`).
+#[derive(Debug)]
+pub struct ClampControlDef {
+    /// Human-readable clamp label (e.g. `"頭"`, `"瞳"`, `"身体"`).
+    pub label: String,
+    /// Horizontal variable name (`var_lr`, e.g. `"head_LR"`).
+    pub var_lr: String,
+    /// Vertical variable name (`var_ud`, e.g. `"head_UD"`).
+    pub var_ud: String,
+    /// Minimum coordinate value (typically `-100.0`).
+    pub min: f32,
+    /// Maximum coordinate value (typically `100.0`).
+    pub max: f32,
+    /// Clamp algorithm (`SmoothSquareToDisk` or `RadialDisk`).
+    pub clamp_type: ClampType,
+}
+
+/// Automatic eye-blink timing preset (`metadata.blinkParameter`, `sub_1402c16b0`).
+///
+/// PSB stores durations in seconds; parser multiplies by `60.0` into 60 Hz frame units to match
+/// `sub_1402c16b0`.
+#[derive(Debug)]
+pub struct BlinkParamDef {
+    /// Preset identifier referenced by `eyeControl.parameter` (e.g. `"empty"`, `"標準"`, `"速多"`).
+    pub id: String,
+    /// Display label.
+    pub label: String,
+    /// Minimum wait between blinks in 60 Hz frames.
+    pub interval_min_frames: f32,
+    /// Maximum wait between blinks in 60 Hz frames.
+    pub interval_max_frames: f32,
+    /// Eye-closing ramp duration in 60 Hz frames.
+    pub close_frames: f32,
+    /// Eyes-held-closed duration in 60 Hz frames.
+    pub hold_frames: f32,
+    /// Eye-opening ramp duration in 60 Hz frames.
+    pub open_frames: f32,
+}
+
+/// Continuous interval / portal transition graph used by `eyeControl` and `eyebrowControl`
+/// (`sub_1402c3960`, `sub_1402c4980`, `sub_1402f9440`).
+#[derive(Debug, Default)]
+pub struct ControlGraphDef {
+    /// Continuous numeric segments `[a, b]` along which a variable may slide smoothly.
+    pub edges: Vec<[f32; 2]>,
+    /// Portal node sets: values in the same group are mutually connected at zero distance.
+    pub nodes: Vec<Vec<f32>>,
+}
+
+/// Eye openness & automatic blink controller (`metadata.eyeControl`, `sub_1402c3960`,
+/// `sub_1402d6ae0`, `sub_1402d6970`).
+#[derive(Debug)]
+pub struct EyeControlDef {
+    /// Primary eye variable (`label`, e.g. `"face_eye_open"`).
+    pub label: String,
+    /// Left-eye override variable (`varL`, e.g. `"face_eye_open_l"`).
+    pub var_l: String,
+    /// Right-eye override variable (`varR`, e.g. `"face_eye_open_r"`).
+    pub var_r: String,
+    /// Blink preset selector variable (`varB`, e.g. `"face_eye_blink"`).
+    pub var_b: String,
+    /// Neutral open frame (`beginFrame`, typically `0.0`).
+    pub begin_frame: f32,
+    /// Fully closed blink frame (`endFrame`, typically `10.0`).
+    pub end_frame: f32,
+    /// Default blink enabled flag (`blinkEnabled`).
+    pub blink_enabled: bool,
+    /// Default `blinkParameter` preset ID (`parameter`, e.g. `"標準"`).
+    pub parameter_id: String,
+    /// Fallback minimum blink interval in 60 Hz frames (`blinkIntervalMin`).
+    pub blink_interval_min: f32,
+    /// Fallback maximum blink interval in 60 Hz frames (`blinkIntervalMax`).
+    pub blink_interval_max: f32,
+    /// Fallback total blink cycle frame count (`blinkFrameCount`).
+    pub blink_frame_count: f32,
+    /// Transition graph (`edge` + `node`).
+    pub graph: ControlGraphDef,
+}
+
+/// Eyebrow / facial sub-part graph controller (`metadata.eyebrowControl`, `sub_1402c4980`,
+/// `sub_1402d6460`).
+#[derive(Debug)]
+pub struct EyebrowControlDef {
+    /// Driven variable name (`label`, e.g. `"face_eyebrow"`, `"face_eyebrow_sp"`).
+    pub label: String,
+    /// Neutral/initial frame (`beginFrame`).
+    pub begin_frame: f32,
+    /// Transition graph (`edge` + `node`).
+    pub graph: ControlGraphDef,
+}
+
+/// Mouth shape & lip-sync controller (`metadata.mouthControl`, `sub_1402c65d0`, `sub_1402d7690`).
+#[derive(Debug)]
+pub struct MouthControlDef {
+    /// Mouth shape selector variable (`label`, e.g. `"face_mouth"`).
+    pub label: String,
+    /// Lip-sync openness variable (`talkLabel`, e.g. `"face_talk"`).
+    pub talk_label: String,
+    /// Initial mouth shape frame (`beginFrame`).
+    pub begin_frame: f32,
+}
+
+/// Shared Velvety physics parameters (`metadata.velvetyCommonParams`, `sub_1402e6e30`).
+#[derive(Debug)]
+pub struct VelvetyCommonParams {
+    /// Pixels per meter (`ppm`, typically ~1500 px/m).
+    pub ppm: f32,
+    /// Maximum physics dependency depth (`velvetyPartsMaxDepth`, default `1`).
+    pub max_depth: u32,
+    /// Reference layer name for inertial character translation (`velvetyReferenceLayerName`,
+    /// defaults to `"move_LR"` in `sub_1402e6e30`).
+    pub reference_layer: String,
+}
+
+/// Dependency tree node in `metadata.velvetyPartsTree` (`sub_1402f66a0`, `sub_1402f69f0`).
+#[derive(Debug)]
+pub struct VelvetyPartNode {
+    /// Primary layer `uid` owning this Velvety controller.
+    pub uid: String,
+    /// Human-readable part label.
+    pub label: String,
+    /// Author-defined evaluation order hint.
+    pub index: u32,
+    /// Upstream controller UIDs that must evaluate before this node.
+    pub src_uids: Vec<String>,
+    /// Destination layer UIDs receiving this controller's output 4x4 Bezier FFD patch.
+    pub dst_uids: Vec<String>,
+}
+
+/// One hair/cloth strand anchor pair inside [`VelvetyStringDef`].
+///
+/// `Copy` because it is four `f32` normalized patch coordinates.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct VelvetyStringTress {
+    /// Top (pinned) normalized X coordinate in `[0, 1]`.
+    pub top_x: f32,
+    /// Top (pinned) normalized Y coordinate in `[0, 1]`.
+    pub top_y: f32,
+    /// Bottom (free tip) normalized X coordinate in `[0, 1]`.
+    pub bottom_x: f32,
+    /// Bottom (free tip) normalized Y coordinate in `[0, 1]`.
+    pub bottom_y: f32,
+}
+
+/// Strand/hair/cloth chain physics controller (`metadata.velvetyStringControl`, `sub_1402ed670`,
+/// `sub_1402f3c60`).
+#[derive(Debug)]
+pub struct VelvetyStringDef {
+    /// Target layer UID.
+    pub uid: String,
+    /// Pixels per meter.
+    pub ppm: f32,
+    /// Part physical width in meters (`sizeH`).
+    pub size_h: f32,
+    /// Part physical height in meters (`sizeV`).
+    pub size_v: f32,
+    /// Normalized anchor origin X (`originX`).
+    pub origin_x: f32,
+    /// Normalized anchor origin Y (`originY`).
+    pub origin_y: f32,
+    /// Gravity acceleration in m/s^2 (`gravity`, default `9.8`).
+    pub gravity: f32,
+    /// Restoring spring elasticity (`elastic`).
+    pub elastic: f32,
+    /// Damping near the pinned top (`frictionTop`).
+    pub friction_top: f32,
+    /// Damping near the free bottom (`frictionBottom`).
+    pub friction_bottom: f32,
+    /// Straightness restoring bias in `[0, 1]` (`straightness`).
+    pub straightness: f32,
+    /// Response sensitivity multiplier (`sensitivity`).
+    pub sensitivity: f32,
+    /// Simulation speed multiplier (`speed`).
+    pub speed: f32,
+    /// Horizontal inertial coupling scale (`coordScaleH`).
+    pub coord_scale_h: f32,
+    /// Vertical inertial coupling scale (`coordScaleV`).
+    pub coord_scale_v: f32,
+    /// Default gravity angle in radians (`defaultRot`).
+    pub default_rot: f32,
+    /// Whether `defaultRot` defines the local rest direction (`defaultRotAsGravity`).
+    pub default_rot_as_gravity: bool,
+    /// Whether vertical stretch is locked (`verticalLock`).
+    pub vertical_lock: bool,
+    /// Segment density per meter (`numPerMeter`).
+    pub num_per_meter: f32,
+    /// Internal physics sub-step count (`subStep`).
+    pub sub_step: u8,
+    /// Speed multiplier variable names (`speedVariables`, e.g. `speed_physics`, `speed_string`).
+    pub speed_variables: Vec<String>,
+    /// Strand definitions along the part (`tresses`).
+    pub tresses: Vec<VelvetyStringTress>,
+}
+
+/// One soft-body spring bob inside [`VelvetyJellyDef`].
+///
+/// `Copy` because it is three `f32` scalars.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct VelvetyJellyTress {
+    /// Normalized center X in `[0, 1]`.
+    pub x: f32,
+    /// Normalized center Y in `[0, 1]`.
+    pub y: f32,
+    /// Influence radius in normalized patch coordinates (`r`).
+    pub r: f32,
+}
+
+/// Soft-body elastic jiggle controller (`metadata.velvetyJellyControl`, `sub_1402eb260`,
+/// `sub_1402f3510`).
+#[derive(Debug)]
+pub struct VelvetyJellyDef {
+    /// Target layer UID.
+    pub uid: String,
+    /// Pixels per meter.
+    pub ppm: f32,
+    /// Part physical width in meters (`sizeH`).
+    pub size_h: f32,
+    /// Part physical height in meters (`sizeV`).
+    pub size_v: f32,
+    /// Horizontal elasticity (`elasticH`).
+    pub elastic_h: f32,
+    /// Vertical elasticity (`elasticV`).
+    pub elastic_v: f32,
+    /// Damping coefficient (`friction`).
+    pub friction: f32,
+    /// Inertial sensitivity (`sensitivity`).
+    pub sensitivity: f32,
+    /// Simulation speed (`speed`).
+    pub speed: f32,
+    /// Deformation stretch factor (`stretchFactor`).
+    pub stretch_factor: f32,
+    /// Deformation tilt factor (`tiltFactor`).
+    pub tilt_factor: f32,
+    /// Displacement limit ratio (`limitLengthRatio`).
+    pub limit_length_ratio: f32,
+    /// Overall blend weight (`weight`).
+    pub weight: f32,
+    /// Horizontal inertial coupling (`coordScaleH`).
+    pub coord_scale_h: f32,
+    /// Vertical inertial coupling (`coordScaleV`).
+    pub coord_scale_v: f32,
+    /// Sub-step count (`subStep`).
+    pub sub_step: u8,
+    /// Speed multiplier variable names (`speedVariables`).
+    pub speed_variables: Vec<String>,
+    /// Pinned anchor points (`fixes`).
+    pub fixes: Vec<[f32; 2]>,
+    /// Soft-body bobs (`tresses`).
+    pub tresses: Vec<VelvetyJellyTress>,
+}
+
+/// Skirt/cloth radial flare & sway controller (`metadata.velvetyBloomControl`, `sub_1402e7270`,
+/// `sub_1402f2cc0`).
+#[derive(Debug)]
+pub struct VelvetyBloomDef {
+    /// Target layer UID.
+    pub uid: String,
+    /// Pixels per meter.
+    pub ppm: f32,
+    /// Part physical width in meters (`sizeH`).
+    pub size_h: f32,
+    /// Part physical height in meters (`sizeV`).
+    pub size_v: f32,
+    /// Pivot center X in normalized patch space (`centerX`).
+    pub center_x: f32,
+    /// Pivot center Y in normalized patch space (`centerY`).
+    pub center_y: f32,
+    /// Restoring elasticity (`elastic`).
+    pub elastic: f32,
+    /// Damping coefficient (`friction`).
+    pub friction: f32,
+    /// Maximum displacement ratio (`limitLengthRatio`).
+    pub limit_length_ratio: f32,
+    /// Pitch deformation weight (`pitchWeight`).
+    pub pitch_weight: f32,
+    /// Rotation deformation weight (`rotateWeight`).
+    pub rotate_weight: f32,
+    /// Trapezoidal flare weight (`trapeziumWeight`).
+    pub trapezium_weight: f32,
+    /// Twist deformation weight (`twistWeight`).
+    pub twist_weight: f32,
+    /// Simulation speed (`speed`).
+    pub speed: f32,
+    /// Horizontal inertial coupling (`coordScaleH`).
+    pub coord_scale_h: f32,
+    /// Vertical inertial coupling (`coordScaleV`).
+    pub coord_scale_v: f32,
+    /// Sub-step count (`subStep`).
+    pub sub_step: u8,
+    /// Speed multiplier variable names (`speedVariables`).
+    pub speed_variables: Vec<String>,
+}
+
+/// Two-endpoint hanging catenary chain controller (`metadata.velvetyCatenaryControl`,
+/// `sub_1402e8170`, `sub_1402f30f0`).
+#[derive(Debug)]
+pub struct VelvetyCatenaryDef {
+    /// Target layer UID.
+    pub uid: String,
+    /// Pixels per meter.
+    pub ppm: f32,
+    /// Part physical width in meters (`sizeH`).
+    pub size_h: f32,
+    /// Part physical height in meters (`sizeV`).
+    pub size_v: f32,
+    /// Gravity acceleration in m/s^2 (`gravity`).
+    pub gravity: f32,
+    /// Gravity angle in degrees (`gravityDirection`, typically `90.0` = downward).
+    pub gravity_direction_deg: f32,
+    /// Restoring elasticity (`elastic`).
+    pub elastic: f32,
+    /// Damping at top/ends (`frictionTop`).
+    pub friction_top: f32,
+    /// Damping at bottom sag (`frictionBottom`).
+    pub friction_bottom: f32,
+    /// Chain slack ratio (`lengthRatio`).
+    pub length_ratio: f32,
+    /// Sag midpoint ratio (`bottomRatio`).
+    pub bottom_ratio: f32,
+    /// Simulation speed (`speed`).
+    pub speed: f32,
+    /// Horizontal inertial coupling (`coordScaleH`).
+    pub coord_scale_h: f32,
+    /// Vertical inertial coupling (`coordScaleV`).
+    pub coord_scale_v: f32,
+    /// Sub-step count (`subStep`).
+    pub sub_step: u8,
+    /// Speed multiplier variable names (`speedVariables`).
+    pub speed_variables: Vec<String>,
+    /// Pinned endpoint positions (`fixes`, typically 2 points).
+    pub fixes: Vec<[f32; 2]>,
+    /// Rest curve sample points (`points`).
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Elastic anchor stretch controller (`metadata.velvetyStretchControl`, `sub_1402ecc80`,
+/// `sub_1402f3930`).
+#[derive(Debug)]
+pub struct VelvetyStretchDef {
+    /// Target layer UID.
+    pub uid: String,
+    /// Pixels per meter.
+    pub ppm: f32,
+    /// Part physical width in meters (`sizeH`).
+    pub size_h: f32,
+    /// Part physical height in meters (`sizeV`).
+    pub size_v: f32,
+    /// Origin X in normalized patch space (`originX`).
+    pub origin_x: f32,
+    /// Origin Y in normalized patch space (`originY`).
+    pub origin_y: f32,
+    /// Pinned anchor points (`fixes`).
+    pub fixes: Vec<[f32; 2]>,
+}
+
+/// Slave FFD synchronization controller (`metadata.velvetySynchronizeControl`, `sub_1402ee910`,
+/// `sub_1402f4090`, `sub_140319040`).
+///
+/// Mirrors/scales the 4x4 Bezier FFD patch generated by `source_uid` onto `uid` (commonly used
+/// for cast hair shadows and paired ribbons).
+#[derive(Debug)]
+pub struct VelvetySynchronizeDef {
+    /// Target layer UID.
+    pub uid: String,
+    /// Upstream Velvety layer UID whose FFD patch is copied (`sourceUid`).
+    pub source_uid: String,
+    /// Overall blend weight toward identity (`weight`).
+    pub weight: f32,
+    /// Horizontal deformation weight (`weightHorizontal`).
+    pub weight_horizontal: f32,
+    /// Vertical deformation weight (`weightVertical`).
+    pub weight_vertical: f32,
+    /// Flip control lattice horizontally (`flipHorizontal`, `sub_140319040`).
+    pub flip_horizontal: bool,
+    /// Flip control lattice vertically (`flipVertical`, `sub_140319040`).
+    pub flip_vertical: bool,
+}
+
+/// Phase-2 parsed E-mote 3.03 live-dynamics definitions (timelines, transitions, clamping,
+/// expression automata, and Velvety physics controllers).
+#[derive(Debug, Default)]
+pub struct EmoteDynamics {
+    /// 1-to-1 companion metadata for [`EmoteMetadata::timelines`] (loop spans & track ranges).
+    pub timeline_spans: Vec<EmoteTimelineSpan>,
+    /// Flat pool of all E-mote timeline variable tracks.
+    pub timeline_tracks: Vec<EmoteTimelineTrack>,
+    /// Flat pool of all E-mote timeline keyframes.
+    pub timeline_keyframes: Vec<EmoteTimelineKeyframe>,
+    /// Enabled timed-transition variable names (`metadata.transitionControl`).
+    pub transitions: Vec<String>,
+    /// Enabled 2D LR/UD variable clamps (`metadata.clampControl`).
+    pub clamps: Vec<ClampControlDef>,
+    /// Immediate/instant variable names (`immediateControl` + `instantVariableList`).
+    pub immediate_vars: Vec<String>,
+    /// Blink timing presets (`metadata.blinkParameter`, converted to 60 Hz frames).
+    pub blink_params: Vec<BlinkParamDef>,
+    /// Enabled eye & blink controllers (`metadata.eyeControl`).
+    pub eye_controls: Vec<EyeControlDef>,
+    /// Enabled eyebrow/part graph controllers (`metadata.eyebrowControl`).
+    pub eyebrow_controls: Vec<EyebrowControlDef>,
+    /// Enabled mouth & lip-sync controllers (`metadata.mouthControl`).
+    pub mouth_controls: Vec<MouthControlDef>,
+    /// Stereovision-matched variable names (`metadata.stereovisionControl.variableMatchList`).
+    pub stereovision_vars: Vec<String>,
+    /// Shared Velvety physics parameters (`metadata.velvetyCommonParams`).
+    pub velvety_common: Option<VelvetyCommonParams>,
+    /// Velvety dependency tree (`metadata.velvetyPartsTree`).
+    pub velvety_parts_tree: Vec<VelvetyPartNode>,
+    /// Strand/hair/cloth chain physics controllers (`velvetyStringControl`).
+    pub velvety_strings: Vec<VelvetyStringDef>,
+    /// Soft-body elastic jiggle controllers (`velvetyJellyControl`).
+    pub velvety_jellies: Vec<VelvetyJellyDef>,
+    /// Skirt/cloth radial bloom controllers (`velvetyBloomControl`).
+    pub velvety_blooms: Vec<VelvetyBloomDef>,
+    /// Two-endpoint hanging catenary controllers (`velvetyCatenaryControl`).
+    pub velvety_catenaries: Vec<VelvetyCatenaryDef>,
+    /// Elastic stretch controllers (`velvetyStretchControl`).
+    pub velvety_stretches: Vec<VelvetyStretchDef>,
+    /// Synchronized FFD follower controllers (`velvetySynchronizeControl`).
+    pub velvety_syncs: Vec<VelvetySynchronizeDef>,
+}
+
+/// Normalizes fullwidth ASCII (`U+FF01..=U+FF5E` and `U+3000`) to halfwidth ASCII, matching
+/// `sub_1402d32f0` in `sgre_steam.exe` for E-mote timeline name lookups.
+pub fn normalize_emote_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        let code = ch as u32;
+        if (0xFF01..=0xFF5E).contains(&code) {
+            if let Some(hw) = char::from_u32(code - 0xFEE0) {
+                out.push(hw);
+                continue;
+            }
+        } else if code == 0x3000 {
+            out.push(' ');
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Parsed E-mote 3.03 rig metadata (`root.metadata`, verified in `sub_1402c7c80`).
 #[derive(Debug)]
 pub struct EmoteMetadata {
@@ -800,6 +1306,8 @@ pub struct EmoteMetadata {
     pub parts_control_count: u16,
     /// Phase-2 Velvety physics modules declared on this rig.
     pub velvety: VelvetyInventory,
+    /// Full Phase-2 live dynamics (timelines, transitions, clamping, automata, Velvety physics).
+    pub dynamics: EmoteDynamics,
 }
 
 /// Complete, parsed, GPU-independent M2LIB PSB v4 motion document.

@@ -23,12 +23,16 @@ use m2_media::{ChunkRef, TileFormat};
 use crate::draw::{BlendMode, Rect2D};
 use crate::error::{Error, Result};
 use crate::model::{
-    AtlasRef, CharaDef, CoordPath, EasingCurve, EmoteMetadata, EmoteSelectorControl,
-    EmoteSelectorOption, EmoteSelectorRange, EmoteTimelineDef, EmoteVariableDef,
-    EmoteVariablePreset, IconDef, IconMesh, Keyframe, KeyframeCurves, KeyframeKind, LayerDef,
-    LayerType, MotionData, MotionDef, MotionKind, NestedMotionCtrl, NestedMotionRef, ParameterDef,
+    AtlasRef, BlinkParamDef, CharaDef, ClampControlDef, ClampType, ControlGraphDef, CoordPath,
+    EasingCurve, EmoteDynamics, EmoteMetadata, EmoteSelectorControl, EmoteSelectorOption,
+    EmoteSelectorRange, EmoteTimelineDef, EmoteTimelineKeyframe, EmoteTimelineSpan,
+    EmoteTimelineTrack, EmoteVariableDef, EmoteVariablePreset, EyeControlDef, EyebrowControlDef,
+    IconDef, IconMesh, Keyframe, KeyframeCurves, KeyframeKind, LayerDef, LayerType, MotionData,
+    MotionDef, MotionKind, MouthControlDef, NestedMotionCtrl, NestedMotionRef, ParameterDef,
     RangeU32, ScreenSize, ShapeType, SplineKnot, SplineSegment, StencilType, TransformOp,
-    VariableKeyframe, VariableTrack, VelvetyInventory,
+    VariableKeyframe, VariableTrack, VelvetyBloomDef, VelvetyCatenaryDef, VelvetyCommonParams,
+    VelvetyInventory, VelvetyJellyDef, VelvetyJellyTress, VelvetyPartNode, VelvetyStretchDef,
+    VelvetyStringDef, VelvetyStringTress, VelvetySynchronizeDef, normalize_emote_label,
 };
 
 /// Pre-resolved PSB name trie IDs for hot fields so object lookups run as O(log N) binary searches
@@ -1232,10 +1236,12 @@ fn parse_emote_metadata(meta: ObjectRef<'_>) -> Result<EmoteMetadata> {
         }
     }
 
-    // `timelineControl` (`sub_1402c5d80`).
+    // `timelineControl` (`sub_1402c5d80`, `sub_1402c54a0`).
     let mut timelines = Vec::new();
+    let mut dynamics = EmoteDynamics::default();
     if let Some(ValueRef::List(tlist)) = meta.get("timelineControl")? {
         timelines.reserve(tlist.len());
+        dynamics.timeline_spans.reserve(tlist.len());
         for item in tlist.iter() {
             if let ValueRef::Object(tobj) = item? {
                 let label = tobj
@@ -1245,7 +1251,64 @@ fn parse_emote_metadata(meta: ObjectRef<'_>) -> Result<EmoteMetadata> {
                     .to_owned();
                 let diff = tobj.get("diff")?.and_then(val_to_bool).unwrap_or(false);
                 let last_time = tobj.get("lastTime")?.and_then(val_to_f32).unwrap_or(-1.0);
-                let loop_time = tobj.get("loopTime")?.and_then(val_to_f32).unwrap_or(-1.0);
+                let loop_begin = tobj.get("loopBegin")?.and_then(val_to_f32).unwrap_or(-1.0);
+                let loop_end = tobj.get("loopEnd")?.and_then(val_to_f32).unwrap_or(-1.0);
+                let loop_time = tobj
+                    .get("loopTime")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(loop_begin);
+
+                let track_start = dynamics.timeline_tracks.len() as u32;
+                if let Some(ValueRef::List(vlist)) = tobj.get("variableList")? {
+                    dynamics.timeline_tracks.reserve(vlist.len());
+                    for vitem in vlist.iter() {
+                        let ValueRef::Object(vobj) = vitem? else {
+                            continue;
+                        };
+                        let vlabel = vobj.get("label")?.and_then(|v| v.as_str()).unwrap_or("");
+                        let kf_start = dynamics.timeline_keyframes.len() as u32;
+                        if let Some(ValueRef::List(flist)) = vobj.get("frameList")? {
+                            dynamics.timeline_keyframes.reserve(flist.len());
+                            for fitem in flist.iter() {
+                                let ValueRef::Object(fobj) = fitem? else {
+                                    continue;
+                                };
+                                let time = fobj.get("time")?.and_then(val_to_f32).unwrap_or(0.0);
+                                let ftype = fobj.get("type")?.and_then(val_to_i32).unwrap_or(0);
+                                let (empty, value, easing) = if ftype == 0 {
+                                    (true, 0.0, 0.0)
+                                } else if let Some(ValueRef::Object(cobj)) = fobj.get("content")? {
+                                    (
+                                        false,
+                                        cobj.get("value")?.and_then(val_to_f32).unwrap_or(0.0),
+                                        cobj.get("easing")?.and_then(val_to_f32).unwrap_or(0.0),
+                                    )
+                                } else {
+                                    (false, 0.0, 0.0)
+                                };
+                                dynamics.timeline_keyframes.push(EmoteTimelineKeyframe {
+                                    time,
+                                    empty,
+                                    value,
+                                    easing,
+                                });
+                            }
+                        }
+                        let kf_len = (dynamics.timeline_keyframes.len() as u32) - kf_start;
+                        dynamics.timeline_tracks.push(EmoteTimelineTrack {
+                            label: vlabel.to_owned(),
+                            keyframes: RangeU32::new(kf_start, kf_len),
+                        });
+                    }
+                }
+                let track_len = (dynamics.timeline_tracks.len() as u32) - track_start;
+                let normalized_label = normalize_emote_label(&label);
+                dynamics.timeline_spans.push(EmoteTimelineSpan {
+                    loop_begin,
+                    loop_end,
+                    tracks: RangeU32::new(track_start, track_len),
+                    normalized_label,
+                });
                 timelines.push(EmoteTimelineDef {
                     label,
                     diff,
@@ -1260,6 +1323,9 @@ fn parse_emote_metadata(meta: ObjectRef<'_>) -> Result<EmoteMetadata> {
     let mut selectors = Vec::new();
     parse_emote_selector_list(meta, "selectorControl", &mut selectors)?;
     parse_emote_selector_list(meta, "customSelectorList", &mut selectors)?;
+
+    // Phase-2 live dynamics controllers (`sub_1402c7c80` & `sub_1402e6e30`).
+    parse_emote_dynamics(meta, &mut dynamics)?;
 
     let list_count = |key: &str| -> Result<u16> {
         Ok(match meta.get(key)? {
@@ -1297,7 +1363,800 @@ fn parse_emote_metadata(meta: ObjectRef<'_>) -> Result<EmoteMetadata> {
         bust_control_count: list_count("bustControl")?,
         parts_control_count: list_count("partsControl")?,
         velvety,
+        dynamics,
     })
+}
+
+fn parse_emote_dynamics(meta: ObjectRef<'_>, out: &mut EmoteDynamics) -> Result<()> {
+    // `transitionControl` (`sub_1402c91d0`).
+    if let Some(ValueRef::List(list)) = meta.get("transitionControl")? {
+        out.transitions.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            if !obj.get("enabled")?.and_then(val_to_bool).unwrap_or(false) {
+                continue;
+            }
+            if let Some(label) = obj.get("label")?.and_then(|v| v.as_str())
+                && !label.is_empty()
+            {
+                out.transitions.push(label.to_owned());
+            }
+        }
+    }
+
+    // `clampControl` (`sub_1402c2f90`).
+    if let Some(ValueRef::List(list)) = meta.get("clampControl")? {
+        out.clamps.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            if !obj.get("enabled")?.and_then(val_to_bool).unwrap_or(false) {
+                continue;
+            }
+            let var_lr = obj
+                .get("var_lr")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let var_ud = obj
+                .get("var_ud")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if var_lr.is_empty() || var_ud.is_empty() {
+                continue;
+            }
+            out.clamps.push(ClampControlDef {
+                label: obj
+                    .get("label")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                var_lr,
+                var_ud,
+                min: obj.get("min")?.and_then(val_to_f32).unwrap_or(-100.0),
+                max: obj.get("max")?.and_then(val_to_f32).unwrap_or(100.0),
+                clamp_type: ClampType::from_raw(obj.get("type")?.and_then(val_to_i32).unwrap_or(0)),
+            });
+        }
+    }
+
+    // `immediateControl` + `instantVariableList`.
+    if let Some(ValueRef::List(list)) = meta.get("immediateControl")? {
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            if !obj.get("enabled")?.and_then(val_to_bool).unwrap_or(false) {
+                continue;
+            }
+            if let Some(label) = obj.get("label")?.and_then(|v| v.as_str())
+                && !label.is_empty()
+                && !out.immediate_vars.iter().any(|s| s == label)
+            {
+                out.immediate_vars.push(label.to_owned());
+            }
+        }
+    }
+    if let Some(ValueRef::List(list)) = meta.get("instantVariableList")? {
+        for item in list.iter() {
+            if let ValueRef::String(label) = item?
+                && !label.is_empty()
+                && !out.immediate_vars.iter().any(|s| s == label)
+            {
+                out.immediate_vars.push(label.to_owned());
+            }
+        }
+    }
+
+    // `blinkParameter` (`sub_1402c16b0`, converts seconds -> 60 Hz frames via `* 60.0`).
+    if let Some(ValueRef::List(list)) = meta.get("blinkParameter")? {
+        out.blink_params.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let id = obj
+                .get("id")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let label = obj
+                .get("label")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            out.blink_params.push(BlinkParamDef {
+                id,
+                label,
+                interval_min_frames: obj
+                    .get("intervalMin")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    * 60.0,
+                interval_max_frames: obj
+                    .get("intervalMax")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    * 60.0,
+                close_frames: obj
+                    .get("closeTime")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    * 60.0,
+                hold_frames: obj
+                    .get("holdTime")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    * 60.0,
+                open_frames: obj
+                    .get("openTime")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    * 60.0,
+            });
+        }
+    }
+
+    // `eyeControl` (`sub_1402c3960`).
+    if let Some(ValueRef::List(list)) = meta.get("eyeControl")? {
+        out.eye_controls.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            if !obj.get("enabled")?.and_then(val_to_bool).unwrap_or(false) {
+                continue;
+            }
+            out.eye_controls.push(EyeControlDef {
+                label: obj
+                    .get("label")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                var_l: obj
+                    .get("varL")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                var_r: obj
+                    .get("varR")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                var_b: obj
+                    .get("varB")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                begin_frame: obj.get("beginFrame")?.and_then(val_to_f32).unwrap_or(0.0),
+                end_frame: obj.get("endFrame")?.and_then(val_to_f32).unwrap_or(10.0),
+                blink_enabled: obj
+                    .get("blinkEnabled")?
+                    .and_then(val_to_bool)
+                    .unwrap_or(true),
+                parameter_id: obj
+                    .get("parameter")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                blink_interval_min: obj
+                    .get("blinkIntervalMin")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(30.0),
+                blink_interval_max: obj
+                    .get("blinkIntervalMax")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(180.0),
+                blink_frame_count: obj
+                    .get("blinkFrameCount")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(16.0),
+                graph: parse_control_graph(obj)?,
+            });
+        }
+    }
+
+    // `eyebrowControl` (`sub_1402c4980`).
+    if let Some(ValueRef::List(list)) = meta.get("eyebrowControl")? {
+        out.eyebrow_controls.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            if !obj.get("enabled")?.and_then(val_to_bool).unwrap_or(false) {
+                continue;
+            }
+            out.eyebrow_controls.push(EyebrowControlDef {
+                label: obj
+                    .get("label")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                begin_frame: obj.get("beginFrame")?.and_then(val_to_f32).unwrap_or(0.0),
+                graph: parse_control_graph(obj)?,
+            });
+        }
+    }
+
+    // `mouthControl` (`sub_1402c65d0`).
+    if let Some(ValueRef::List(list)) = meta.get("mouthControl")? {
+        out.mouth_controls.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            if !obj.get("enabled")?.and_then(val_to_bool).unwrap_or(false) {
+                continue;
+            }
+            out.mouth_controls.push(MouthControlDef {
+                label: obj
+                    .get("label")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                talk_label: obj
+                    .get("talkLabel")?
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                begin_frame: obj.get("beginFrame")?.and_then(val_to_f32).unwrap_or(0.0),
+            });
+        }
+    }
+
+    // `stereovisionControl` (`sub_1402c8da0`).
+    if let Some(ValueRef::Object(sobj)) = meta.get("stereovisionControl")?
+        && let Some(ValueRef::List(vlist)) = sobj.get("variableMatchList")?
+    {
+        out.stereovision_vars.reserve(vlist.len());
+        for item in vlist.iter() {
+            if let ValueRef::String(s) = item? {
+                out.stereovision_vars.push(s.to_owned());
+            }
+        }
+    }
+
+    // `velvetyCommonParams` (`sub_1402e6e30`).
+    let default_ppm = if let Some(ValueRef::Object(vobj)) = meta.get("velvetyCommonParams")? {
+        let ppm = vobj
+            .get("ppm")?
+            .and_then(val_to_f32)
+            .unwrap_or(1500.0)
+            .max(1.0);
+        let max_depth = vobj
+            .get("velvetyPartsMaxDepth")?
+            .and_then(val_to_u32)
+            .or_else(|| {
+                meta.get("velvetyPartsMaxDepth")
+                    .ok()
+                    .flatten()
+                    .and_then(val_to_u32)
+            })
+            .unwrap_or(1);
+        let reference_layer = vobj
+            .get("velvetyReferenceLayerName")?
+            .and_then(|v| v.as_str())
+            .unwrap_or("move_LR")
+            .to_owned();
+        out.velvety_common = Some(VelvetyCommonParams {
+            ppm,
+            max_depth,
+            reference_layer,
+        });
+        ppm
+    } else {
+        1500.0
+    };
+
+    // `velvetyPartsTree` (`sub_1402f66a0`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetyPartsTree")? {
+        out.velvety_parts_tree.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() {
+                continue;
+            }
+            let label = obj
+                .get("label")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let index = obj.get("index")?.and_then(val_to_u32).unwrap_or(0);
+            let src_uids = parse_string_list(obj, "srcUids")?;
+            let mut dst_uids = parse_string_list(obj, "dstUids")?;
+            // Include recursive `children` UIDs if not already in `dstUids`.
+            collect_velvety_children_uids(obj, &mut dst_uids)?;
+            out.velvety_parts_tree.push(VelvetyPartNode {
+                uid,
+                label,
+                index,
+                src_uids,
+                dst_uids,
+            });
+        }
+    }
+
+    // `velvetyStringControl` (`sub_1402ed670`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetyStringControl")? {
+        out.velvety_strings.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() {
+                continue;
+            }
+            let mut tresses = Vec::new();
+            if let Some(ValueRef::List(tlist)) = obj.get("tresses")? {
+                tresses.reserve(tlist.len());
+                for titem in tlist.iter() {
+                    if let ValueRef::Object(tobj) = titem? {
+                        tresses.push(VelvetyStringTress {
+                            top_x: tobj.get("topXRate")?.and_then(val_to_f32).unwrap_or(0.5),
+                            top_y: tobj.get("topYRate")?.and_then(val_to_f32).unwrap_or(0.0),
+                            bottom_x: tobj.get("bottomXRate")?.and_then(val_to_f32).unwrap_or(0.5),
+                            bottom_y: tobj.get("bottomYRate")?.and_then(val_to_f32).unwrap_or(1.0),
+                        });
+                    }
+                }
+            }
+            out.velvety_strings.push(VelvetyStringDef {
+                uid,
+                ppm: obj
+                    .get("ppm")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(default_ppm)
+                    .max(1.0),
+                size_h: obj
+                    .get("sizeH")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.2)
+                    .max(0.01),
+                size_v: obj
+                    .get("sizeV")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.4)
+                    .max(0.01),
+                origin_x: obj.get("originX")?.and_then(val_to_f32).unwrap_or(0.5),
+                origin_y: obj.get("originY")?.and_then(val_to_f32).unwrap_or(0.5),
+                gravity: obj.get("gravity")?.and_then(val_to_f32).unwrap_or(9.8),
+                elastic: obj.get("elastic")?.and_then(val_to_f32).unwrap_or(6.0),
+                friction_top: obj.get("frictionTop")?.and_then(val_to_f32).unwrap_or(6.0),
+                friction_bottom: obj
+                    .get("frictionBottom")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(6.0),
+                straightness: obj
+                    .get("straightness")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0),
+                sensitivity: obj.get("sensitivity")?.and_then(val_to_f32).unwrap_or(1.0),
+                speed: obj.get("speed")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_h: obj.get("coordScaleH")?.and_then(val_to_f32).unwrap_or(0.5),
+                coord_scale_v: obj.get("coordScaleV")?.and_then(val_to_f32).unwrap_or(1.0),
+                default_rot: obj.get("defaultRot")?.and_then(val_to_f32).unwrap_or(0.0),
+                default_rot_as_gravity: obj
+                    .get("defaultRotAsGravity")?
+                    .and_then(val_to_bool)
+                    .unwrap_or(true),
+                vertical_lock: obj
+                    .get("verticalLock")?
+                    .and_then(val_to_bool)
+                    .unwrap_or(true),
+                num_per_meter: obj
+                    .get("numPerMeter")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(10.0)
+                    .max(1.0),
+                sub_step: obj
+                    .get("subStep")?
+                    .and_then(val_to_u32)
+                    .unwrap_or(1)
+                    .clamp(1, 8) as u8,
+                speed_variables: parse_string_list(obj, "speedVariables")?,
+                tresses,
+            });
+        }
+    }
+
+    // `velvetyJellyControl` (`sub_1402eb260`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetyJellyControl")? {
+        out.velvety_jellies.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() {
+                continue;
+            }
+            let mut tresses = Vec::new();
+            if let Some(ValueRef::List(tlist)) = obj.get("tresses")? {
+                tresses.reserve(tlist.len());
+                for titem in tlist.iter() {
+                    if let ValueRef::Object(tobj) = titem? {
+                        tresses.push(VelvetyJellyTress {
+                            x: tobj.get("x")?.and_then(val_to_f32).unwrap_or(0.5),
+                            y: tobj.get("y")?.and_then(val_to_f32).unwrap_or(0.5),
+                            r: tobj
+                                .get("r")?
+                                .and_then(val_to_f32)
+                                .unwrap_or(0.25)
+                                .max(0.02),
+                        });
+                    }
+                }
+            }
+            out.velvety_jellies.push(VelvetyJellyDef {
+                uid,
+                ppm: obj
+                    .get("ppm")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(default_ppm)
+                    .max(1.0),
+                size_h: obj
+                    .get("sizeH")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.3)
+                    .max(0.01),
+                size_v: obj
+                    .get("sizeV")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.3)
+                    .max(0.01),
+                elastic_h: obj.get("elasticH")?.and_then(val_to_f32).unwrap_or(6.0),
+                elastic_v: obj.get("elasticV")?.and_then(val_to_f32).unwrap_or(6.0),
+                friction: obj.get("friction")?.and_then(val_to_f32).unwrap_or(8.0),
+                sensitivity: obj.get("sensitivity")?.and_then(val_to_f32).unwrap_or(1.0),
+                speed: obj.get("speed")?.and_then(val_to_f32).unwrap_or(1.0),
+                stretch_factor: obj
+                    .get("stretchFactor")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5),
+                tilt_factor: obj.get("tiltFactor")?.and_then(val_to_f32).unwrap_or(0.5),
+                limit_length_ratio: obj
+                    .get("limitLengthRatio")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(2.0)
+                    .max(0.1),
+                weight: obj.get("weight")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_h: obj.get("coordScaleH")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_v: obj.get("coordScaleV")?.and_then(val_to_f32).unwrap_or(1.0),
+                sub_step: obj
+                    .get("subStep")?
+                    .and_then(val_to_u32)
+                    .unwrap_or(2)
+                    .clamp(1, 8) as u8,
+                speed_variables: parse_string_list(obj, "speedVariables")?,
+                fixes: parse_xy_object_list(obj, "fixes")?,
+                tresses,
+            });
+        }
+    }
+
+    // `velvetyBloomControl` (`sub_1402e7270`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetyBloomControl")? {
+        out.velvety_blooms.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() {
+                continue;
+            }
+            out.velvety_blooms.push(VelvetyBloomDef {
+                uid,
+                ppm: obj
+                    .get("ppm")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(default_ppm)
+                    .max(1.0),
+                size_h: obj
+                    .get("sizeH")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.3)
+                    .max(0.01),
+                size_v: obj
+                    .get("sizeV")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.3)
+                    .max(0.01),
+                center_x: obj.get("centerX")?.and_then(val_to_f32).unwrap_or(0.5),
+                center_y: obj.get("centerY")?.and_then(val_to_f32).unwrap_or(0.5),
+                elastic: obj.get("elastic")?.and_then(val_to_f32).unwrap_or(6.0),
+                friction: obj.get("friction")?.and_then(val_to_f32).unwrap_or(6.0),
+                limit_length_ratio: obj
+                    .get("limitLengthRatio")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(2.0)
+                    .max(0.1),
+                pitch_weight: obj.get("pitchWeight")?.and_then(val_to_f32).unwrap_or(0.5),
+                rotate_weight: obj.get("rotateWeight")?.and_then(val_to_f32).unwrap_or(0.5),
+                trapezium_weight: obj
+                    .get("trapeziumWeight")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5),
+                twist_weight: obj.get("twistWeight")?.and_then(val_to_f32).unwrap_or(0.5),
+                speed: obj.get("speed")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_h: obj.get("coordScaleH")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_v: obj.get("coordScaleV")?.and_then(val_to_f32).unwrap_or(1.0),
+                sub_step: obj
+                    .get("subStep")?
+                    .and_then(val_to_u32)
+                    .unwrap_or(1)
+                    .clamp(1, 8) as u8,
+                speed_variables: parse_string_list(obj, "speedVariables")?,
+            });
+        }
+    }
+
+    // `velvetyCatenaryControl` (`sub_1402e8170`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetyCatenaryControl")? {
+        out.velvety_catenaries.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() {
+                continue;
+            }
+            let mut points = Vec::new();
+            if let Some(ValueRef::List(plist)) = obj.get("points")? {
+                let pairs = plist.len() / 2;
+                points.reserve(pairs);
+                for k in 0..pairs {
+                    let x = plist.get(k * 2)?.and_then(val_to_f32).unwrap_or(0.0);
+                    let y = plist.get(k * 2 + 1)?.and_then(val_to_f32).unwrap_or(0.0);
+                    points.push([x, y]);
+                }
+            }
+            out.velvety_catenaries.push(VelvetyCatenaryDef {
+                uid,
+                ppm: obj
+                    .get("ppm")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(default_ppm)
+                    .max(1.0),
+                size_h: obj
+                    .get("sizeH")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5)
+                    .max(0.01),
+                size_v: obj
+                    .get("sizeV")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5)
+                    .max(0.01),
+                gravity: obj.get("gravity")?.and_then(val_to_f32).unwrap_or(9.8),
+                gravity_direction_deg: obj
+                    .get("gravityDirection")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(90.0),
+                elastic: obj.get("elastic")?.and_then(val_to_f32).unwrap_or(6.0),
+                friction_top: obj.get("frictionTop")?.and_then(val_to_f32).unwrap_or(6.0),
+                friction_bottom: obj
+                    .get("frictionBottom")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(6.0),
+                length_ratio: obj.get("lengthRatio")?.and_then(val_to_f32).unwrap_or(1.5),
+                bottom_ratio: obj.get("bottomRatio")?.and_then(val_to_f32).unwrap_or(0.5),
+                speed: obj.get("speed")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_h: obj.get("coordScaleH")?.and_then(val_to_f32).unwrap_or(1.0),
+                coord_scale_v: obj.get("coordScaleV")?.and_then(val_to_f32).unwrap_or(1.0),
+                sub_step: obj
+                    .get("subStep")?
+                    .and_then(val_to_u32)
+                    .unwrap_or(1)
+                    .clamp(1, 8) as u8,
+                speed_variables: parse_string_list(obj, "speedVariables")?,
+                fixes: parse_xy_object_list(obj, "fixes")?,
+                points,
+            });
+        }
+    }
+
+    // `velvetyStretchControl` (`sub_1402ecc80`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetyStretchControl")? {
+        out.velvety_stretches.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() {
+                continue;
+            }
+            out.velvety_stretches.push(VelvetyStretchDef {
+                uid,
+                ppm: obj
+                    .get("ppm")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(default_ppm)
+                    .max(1.0),
+                size_h: obj
+                    .get("sizeH")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5)
+                    .max(0.01),
+                size_v: obj
+                    .get("sizeV")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(0.5)
+                    .max(0.01),
+                origin_x: obj.get("originX")?.and_then(val_to_f32).unwrap_or(0.5),
+                origin_y: obj.get("originY")?.and_then(val_to_f32).unwrap_or(0.5),
+                fixes: parse_xy_object_list(obj, "fixes")?,
+            });
+        }
+    }
+
+    // `velvetySynchronizeControl` (`sub_1402ee910`, `sub_140319040`).
+    if let Some(ValueRef::List(list)) = meta.get("velvetySynchronizeControl")? {
+        out.velvety_syncs.reserve(list.len());
+        for item in list.iter() {
+            let ValueRef::Object(obj) = item? else {
+                continue;
+            };
+            let uid = obj
+                .get("uid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let source_uid = obj
+                .get("sourceUid")?
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if uid.is_empty() || source_uid.is_empty() {
+                continue;
+            }
+            out.velvety_syncs.push(VelvetySynchronizeDef {
+                uid,
+                source_uid,
+                weight: obj.get("weight")?.and_then(val_to_f32).unwrap_or(1.0),
+                weight_horizontal: obj
+                    .get("weightHorizontal")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(1.0),
+                weight_vertical: obj
+                    .get("weightVertical")?
+                    .and_then(val_to_f32)
+                    .unwrap_or(1.0),
+                flip_horizontal: obj
+                    .get("flipHorizontal")?
+                    .and_then(val_to_bool)
+                    .unwrap_or(false),
+                flip_vertical: obj
+                    .get("flipVertical")?
+                    .and_then(val_to_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_control_graph(obj: ObjectRef<'_>) -> Result<ControlGraphDef> {
+    let mut graph = ControlGraphDef::default();
+    if let Some(ValueRef::List(elist)) = obj.get("edge")? {
+        graph.edges.reserve(elist.len());
+        for item in elist.iter() {
+            if let ValueRef::List(pair) = item?
+                && pair.len() >= 2
+            {
+                let a = pair.get(0)?.and_then(val_to_f32).unwrap_or(0.0);
+                let b = pair.get(1)?.and_then(val_to_f32).unwrap_or(0.0);
+                graph.edges.push([a, b]);
+            }
+        }
+    }
+    if let Some(ValueRef::List(nlist)) = obj.get("node")? {
+        graph.nodes.reserve(nlist.len());
+        for item in nlist.iter() {
+            if let ValueRef::List(group) = item? {
+                let mut vals = Vec::with_capacity(group.len());
+                for v in group.iter() {
+                    if let Some(f) = val_to_f32(v?) {
+                        vals.push(f);
+                    }
+                }
+                if vals.len() >= 2 {
+                    graph.nodes.push(vals);
+                }
+            }
+        }
+    }
+    Ok(graph)
+}
+
+fn parse_string_list(obj: ObjectRef<'_>, key: &str) -> Result<Vec<String>> {
+    let Some(ValueRef::List(list)) = obj.get(key)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        if let ValueRef::String(s) = item?
+            && !s.is_empty()
+        {
+            out.push(s.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn collect_velvety_children_uids(obj: ObjectRef<'_>, dst_uids: &mut Vec<String>) -> Result<()> {
+    let Some(ValueRef::List(children)) = obj.get("children")? else {
+        return Ok(());
+    };
+    for child in children.iter() {
+        let ValueRef::Object(cobj) = child? else {
+            continue;
+        };
+        if let Some(uid) = cobj.get("uid")?.and_then(|v| v.as_str())
+            && !uid.is_empty()
+            && !dst_uids.iter().any(|u| u == uid)
+        {
+            dst_uids.push(uid.to_owned());
+        }
+        collect_velvety_children_uids(cobj, dst_uids)?;
+    }
+    Ok(())
+}
+
+fn parse_xy_object_list(obj: ObjectRef<'_>, key: &str) -> Result<Vec<[f32; 2]>> {
+    let Some(ValueRef::List(list)) = obj.get(key)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        if let ValueRef::Object(pt) = item? {
+            let x = pt.get("x")?.and_then(val_to_f32).unwrap_or(0.5);
+            let y = pt.get("y")?.and_then(val_to_f32).unwrap_or(0.5);
+            out.push([x, y]);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_emote_selector_list(
