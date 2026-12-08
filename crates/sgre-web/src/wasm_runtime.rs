@@ -34,7 +34,7 @@ fn post_worker_message(msg: &Object) {
 }
 
 /// Posts a boot progress update (`{ type: "progress", stage, pct, text }`) from inside the Worker.
-fn post_worker_progress(stage: &str, pct: u32, text: &str) {
+pub(crate) fn post_worker_progress(stage: &str, pct: u32, text: &str) {
     let obj = Object::new();
     let _ = Reflect::set(
         &obj,
@@ -606,9 +606,10 @@ impl WasmRuntime {
         };
         let backend_info = format!("{backend_name} ({tex_mode})");
 
-        post_worker_progress("boot", 98, "Demarrage du jeu (script/main.nut)...");
-
+        post_worker_progress("boot", 98, "Demarrage [1/5] provider VFS...");
         let provider = build_archive_provider(local_files, http_ranges, preloaded)?;
+
+        post_worker_progress("boot", 98, "Demarrage [2/5] sauvegardes locales...");
         let mut raw_store = WebSaveStore::new();
         if !initial_saves_json.trim().is_empty() {
             let _ = raw_store.import_json(initial_saves_json, false);
@@ -625,10 +626,14 @@ impl WasmRuntime {
         host_cfg.external_movie_clock = true;
         host_cfg.vfs_cache_limit_bytes = WEB_VFS_CACHE_BYTES;
 
+        post_worker_progress("boot", 98, "Demarrage [3/5] initialisation VM Squirrel...");
         let mut host = Host::new(host_cfg, Box::new(provider), Box::new(saves.share()));
+
+        post_worker_progress("boot", 98, "Demarrage [4/5] execution script/main.nut...");
         host.boot()
             .map_err(|e| JsValue::from_str(&format!("failed to boot script/main.nut: {e}")))?;
 
+        post_worker_progress("boot", 99, "Demarrage [5/5] synchronisation audio...");
         let mut audio = WebAudioBridge::new(audio_sample_rate);
         audio.sync_with_host(&mut host);
 

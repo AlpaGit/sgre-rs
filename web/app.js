@@ -521,12 +521,14 @@ function handleWorkerMessage(ev) {
 
     case "progress": {
       if (state.booting) {
+        const prevStage = state.bootStage;
         if (msg.stage) state.bootStage = msg.stage;
         if (typeof msg.pct === "number") state.bootPct = msg.pct;
+        if (msg.text) state.bootText = msg.text;
         setStatus(msg.text || "Initialisation...", msg.pct);
-        // Once GPU init completes and we reach `script/main.nut` (98%), extend the watchdog
-        // so script/archive boot has a full 15s window without triggering the 10s GPU fallback.
-        if (msg.stage === "boot") {
+        // Once GPU init completes and we first enter `script/main.nut` (98%), extend the watchdog
+        // once so script/archive boot has a full 15s window without triggering the 10s GPU fallback.
+        if (msg.stage === "boot" && prevStage !== "boot") {
           armBootWatchdog(BOOT_FALLBACK_TIMEOUT_MS);
         }
       }
@@ -1573,8 +1575,16 @@ function handleBootFailure(reason, isTimeout) {
   }
   teardownSession();
   clearStatus();
-  const stageLabel = stage === "wasm" ? "93% WASM" : stage === "gpu" ? "95% GPU" : stage === "boot" ? "98% script/main.nut" : `${pct}%`;
-  showError(`Echec du demarrage (etape ${stageLabel}) : ${reason}`);
+  const stageLabel =
+    state.bootText ||
+    (stage === "wasm"
+      ? "93% WASM"
+      : stage === "gpu"
+        ? "95% GPU"
+        : stage === "boot"
+          ? "98% script/main.nut"
+          : `${pct}%`);
+  showError(`Echec du demarrage (${stageLabel}) : ${reason}`);
 }
 
 function setupCanvasResizeObserver() {

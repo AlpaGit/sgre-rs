@@ -158,6 +158,13 @@ fn read_http_range_into(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "slice exceeds usize"))?;
 
     for attempt in 0u8..2 {
+        let short_name = url.rsplit('/').next().unwrap_or(url);
+        let short_name = short_name.split('?').next().unwrap_or(short_name);
+        crate::wasm_runtime::post_worker_progress(
+            "boot",
+            98,
+            &format!("Lecture reseau {short_name} ({range_header})..."),
+        );
         let xhr = XmlHttpRequest::new()
             .map_err(|e| io::Error::other(format!("XmlHttpRequest::new failed: {e:?}")))?;
         xhr.open_with_async("GET", url, false)
