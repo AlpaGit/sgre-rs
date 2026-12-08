@@ -115,6 +115,9 @@ pub struct Host {
     scene: Rc<RefCell<SceneGraph>>,
     scheduler: Rc<RefCell<Scheduler>>,
     save_store: Rc<RefCell<Box<dyn SaveStore>>>,
+    /// Weak references to live `RawTex`/`LayerRawTex` Squirrel instances for per-frame
+    /// `onProcess()` dispatch (`sgre_steam.exe` `0x14005df00` / `0x140291d90`).
+    raw_tex_hooks: Rc<RefCell<Vec<(u64, Value)>>>,
     script_args: Vec<String>,
     booted: bool,
     root_thread_id: Option<ThreadId>,
@@ -144,6 +147,7 @@ impl Host {
 
         let scheduler = Rc::new(RefCell::new(Scheduler::new()));
         let save_store_rc: Rc<RefCell<Box<dyn SaveStore>>> = Rc::new(RefCell::new(save_store));
+        let raw_tex_hooks: Rc<RefCell<Vec<(u64, Value)>>> = Rc::new(RefCell::new(Vec::new()));
 
         let mut vm = Vm::new();
 
@@ -165,7 +169,13 @@ impl Host {
         let psb_classes = psb_bridge::register_psb_classes(&mut vm, Rc::clone(&vfs));
         scheduler::register_scheduler(&mut vm, Rc::clone(&scheduler));
         backup::register_backup_classes(&mut vm, Rc::clone(&save_store_rc), psb_classes.clone());
-        native::register_all_natives(&mut vm, Rc::clone(&scene), Rc::clone(&vfs), psb_classes);
+        native::register_all_natives(
+            &mut vm,
+            Rc::clone(&scene),
+            Rc::clone(&vfs),
+            psb_classes,
+            Rc::clone(&raw_tex_hooks),
+        );
         native::attach_object_base_to_native_classes(&vm, &object_cls);
 
         Self {
@@ -174,6 +184,7 @@ impl Host {
             scene,
             scheduler,
             save_store: save_store_rc,
+            raw_tex_hooks,
             script_args: config.script_args,
             booted: false,
             root_thread_id: None,
@@ -239,7 +250,44 @@ impl Host {
             sc.advance_frame(1.0, FRAME_MS_60HZ);
         }
         Scheduler::step(&self.scheduler, &mut self.vm, &self.vfs, 1)?;
+        self.dispatch_raw_tex_on_process();
         Ok(self.scene.borrow().snapshot())
+    }
+
+    /// Dispatches per-frame `onProcess()` callbacks on live `RawTex` and `LayerRawTex` Squirrel
+    /// instances (`sgre_steam.exe` `MyMRawTex::slot_6` @ `0x14005df00`, `0x140291d90`), enabling
+    /// scripts like `LayerMovieDecoder.onProcess()` to call `MovieDecoder.drawTo(this)` every frame.
+    fn dispatch_raw_tex_on_process(&mut self) {
+        let live: Vec<Value> = {
+            let sc = self.scene.borrow();
+            let mut hooks = self.raw_tex_hooks.borrow_mut();
+            let mut out = Vec::new();
+            hooks.retain(|(id, weak)| {
+                if !sc.layers.contains_key(id) {
+                    return false;
+                }
+                let real = weak.real_val();
+                if matches!(real, Value::Null) {
+                    return false;
+                }
+                out.push(real);
+                true
+            });
+            out
+        };
+        if live.is_empty() {
+            return;
+        }
+        let key = Value::string("onProcess");
+        for inst in live {
+            if let Ok(Some(func)) = self.vm.get_property(&inst, &key)
+                && matches!(func, Value::Closure(_) | Value::NativeClosure(_))
+            {
+                if let Err(e) = self.vm.call_value(&func, inst, &[]) {
+                    tracing::debug!("RawTex::onProcess failed: {e}");
+                }
+            }
+        }
     }
 
     /// Returns a snapshot of the current headless scene graph without advancing a frame.

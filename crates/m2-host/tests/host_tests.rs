@@ -947,6 +947,33 @@ fn hit_check_manager_and_affine_layer_contains() {
 #[test]
 fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
     let mut host = new_test_host(true);
+    let base_raw = host
+        .vm_mut()
+        .root_table()
+        .borrow()
+        .raw_get_str("LayerRawTex")
+        .and_then(|v| v.as_class().map(Rc::clone))
+        .expect("LayerRawTex class");
+    let sub_cls = m2_squirrel::NativeClassBuilder::derived(base_raw)
+        .method("onProcess", |vm, args| {
+            let this = args.this(vm).clone();
+            let mov2 = vm
+                .root_table()
+                .borrow()
+                .raw_get_str("mov2")
+                .unwrap_or(Value::Null);
+            if let Ok(Some(draw_to)) = vm.get_property(&mov2, &Value::string("drawTo")) {
+                let _ = vm.call_value(&draw_to, mov2, &[this]);
+            }
+            Ok(Value::Null)
+        })
+        .build();
+    host.vm_mut()
+        .root_table()
+        .borrow_mut()
+        .new_slot(Value::string("TestMovieRawTex"), Value::Class(sub_cls))
+        .expect("register TestMovieRawTex");
+
     eval_squirrel_expr(
         host.vm_mut(),
         r#"
@@ -959,6 +986,8 @@ fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
         ::raw.setOffset(960, 540);
         ::mov <- MovieDecoder("movie/test.webm");
         ::mov.drawTo(::raw);
+        ::mov2 <- MovieDecoder("movie/onprocess.webm");
+        ::raw2 <- TestMovieRawTex(::lay, 1920, 1080);
         ::fill <- FillRect(::lay);
         ::mot <- Motion(::lay);
         ::ephemeral <- Layer(::lay);
@@ -968,13 +997,28 @@ fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
     )
     .expect("eval scene fidelity script");
 
+    let raw_bound_before_step = host
+        .scene()
+        .borrow()
+        .layers
+        .values()
+        .filter(|l| l.kind == m2_host::LayerKind::LayerRawTex && l.movie_id.is_some())
+        .count();
+    assert_eq!(
+        raw_bound_before_step, 1,
+        "only ::raw should be bound before Host::step invokes onProcess"
+    );
+
+    host.step(FrameInput::default())
+        .expect("step invokes LayerRawTex::onProcess");
+
     let (
         back_prio,
         front_prio,
         lay_pos,
         lay_off,
-        raw_movie_id,
-        mov_drawn,
+        raw_bound_after_step,
+        all_movies_drawn,
         fill_color,
         layers_before_drop,
         unplayed_motion_draws,
@@ -992,12 +1036,12 @@ fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
             .values()
             .find(|l| l.kind == m2_host::LayerKind::LayerView && l.offset_x == 960.0)
             .expect("main layer");
-        let raw = sc
+        let raw_bound_after_step = sc
             .layers
             .values()
-            .find(|l| l.kind == m2_host::LayerKind::LayerRawTex)
-            .expect("raw tex layer");
-        let mov = sc.movies.values().next().expect("movie decoder");
+            .filter(|l| l.kind == m2_host::LayerKind::LayerRawTex && l.movie_id.is_some())
+            .count();
+        let all_movies_drawn = sc.movies.len() == 2 && sc.movies.values().all(|m| m.drawn_to_layer);
         let fill = sc
             .layers
             .values()
@@ -1011,8 +1055,8 @@ fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
             front_prio,
             (lay.x, lay.y),
             (lay.offset_x, lay.offset_y),
-            raw.movie_id,
-            mov.drawn_to_layer,
+            raw_bound_after_step,
+            all_movies_drawn,
             fill.fill_color,
             sc.layers.len(),
             draws,
@@ -1025,13 +1069,13 @@ fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
     );
     assert_eq!(lay_pos, (12.0, 34.0));
     assert_eq!(lay_off, (960.0, 540.0));
-    assert!(
-        raw_movie_id.is_some(),
-        "MovieDecoder::drawTo must bind movie_id to LayerRawTex"
+    assert_eq!(
+        raw_bound_after_step, 2,
+        "MovieDecoder::drawTo and LayerRawTex::onProcess must bind both movie_ids"
     );
     assert!(
-        mov_drawn,
-        "MovieDecoder::drawTo must mark MovieNode::drawn_to_layer"
+        all_movies_drawn,
+        "both direct drawTo and onProcess drawTo must mark MovieNode::drawn_to_layer"
     );
     assert_eq!(
         fill_color,

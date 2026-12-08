@@ -70,6 +70,20 @@ fn fs_sprite(in: VertexOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_sprite_stencil_write(in: VertexOut) -> @location(0) vec4<f32> {
+    let tex = sample_swizzled(in.uv, in.flags.x);
+    let rgb = clamp(tex.rgb * in.color_mul.rgb + in.color_add.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let a = clamp(tex.a * in.color_mul.a + in.color_add.a, 0.0, 1.0);
+    if a < 0.05 {
+        discard;
+    }
+    if in.flags.y == 1u {
+        return vec4<f32>(rgb * a, a);
+    }
+    return vec4<f32>(rgb, a);
+}
+
+@fragment
 fn fs_mask_write(in: VertexOut) -> @location(0) vec4<f32> {
     let tex = sample_swizzled(in.uv, in.flags.x);
     let a = clamp(tex.a * in.color_mul.a + in.color_add.a, 0.0, 1.0);

@@ -257,7 +257,6 @@ struct ParentContext {
     color_mul: [f32; 4],
     color_add: [f32; 4],
     clip_rect: Option<Rect2D>,
-    mask_mode: MaskOp,
     ffd_count: usize,
     ffd_indices: [u16; MAX_FFD_STACK],
 }
@@ -273,7 +272,6 @@ impl ParentContext {
             color_mul: [1.0; 4],
             color_add: [0.0; 4],
             clip_rect: None,
-            mask_mode: MaskOp::None,
             ffd_count: 0,
             ffd_indices: [0; MAX_FFD_STACK],
         }
@@ -302,9 +300,11 @@ struct EvalDrawSlot {
     active: bool,
     layer_time: f32,
     sample: SampledFrame,
-    mask_op: MaskOp,
-    /// Relative index of the nearest ancestor `LayerType::StencilComposite` in this motion, if any.
+    /// Relative index of the nearest ancestor mask owner (`StencilComposite` or `Obj(WriteMask)`)
+    /// in this motion, if any.
     stencil_parent: Option<u16>,
+    /// Direct child `StencilComposite(UseMask)` layer clipped to this `Motion` layer's silhouette.
+    use_mask_child: Option<u16>,
     ffd_count: u8,
     ffd_indices: [u16; MAX_FFD_STACK],
 }
@@ -333,8 +333,8 @@ impl Default for EvalDrawSlot {
                 raw_bm: 0x10,
                 bezier_patch: None,
             },
-            mask_op: MaskOp::None,
             stencil_parent: None,
+            use_mask_child: None,
             ffd_count: 0,
             ffd_indices: [0; MAX_FFD_STACK],
         }
@@ -999,6 +999,7 @@ impl<'a> MotionPlayer<'a> {
         self.eval_motion_recursive(
             motion_idx,
             root_time,
+            self.frame,
             root_ctx,
             true,
             0,
@@ -1025,6 +1026,7 @@ impl<'a> MotionPlayer<'a> {
         self.eval_motion_recursive(
             motion_idx,
             root_time,
+            self.frame,
             root_ctx,
             true,
             0,
@@ -1050,6 +1052,7 @@ impl<'a> MotionPlayer<'a> {
         self.eval_motion_recursive(
             motion_idx,
             root_time,
+            self.frame,
             root_ctx,
             true,
             0,
@@ -1113,6 +1116,7 @@ impl<'a> MotionPlayer<'a> {
         &mut self,
         motion_idx: u32,
         motion_time: f32,
+        clock_time: f32,
         parent_ctx: ParentContext,
         is_root: bool,
         depth: usize,
@@ -1126,6 +1130,7 @@ impl<'a> MotionPlayer<'a> {
         self.apply_motion_variable_tracks(motion_idx, motion_time);
 
         let mdef = &self.data.motions[motion_idx as usize];
+        let motion_is_param = mdef.parameterize.is_some();
         let layer_global_start = mdef.layers.start as usize;
         let layers = self.data.motion_layers(motion_idx);
         let params = self.data.motion_parameters(motion_idx);
@@ -1591,13 +1596,6 @@ impl<'a> MotionPlayer<'a> {
                 }
             }
 
-            // Determine stencil/mask op for this layer.
-            let layer_mask_op = match layer.stencil_type {
-                StencilType::WriteMask => MaskOp::PushMask,
-                StencilType::UseMask => MaskOp::UseMask,
-                StencilType::None | StencilType::Unknown(_) => parent_ctx.mask_mode,
-            };
-
             let tint_alpha_zero = (world_tint & 0xff) == 0;
             let self_visible = ov.visible && world_opa > 0.0 && !tint_alpha_zero;
 
@@ -1621,19 +1619,24 @@ impl<'a> MotionPlayer<'a> {
                 bounds: computed_bounds,
             };
 
-            // Find nearest active ancestor `LayerType::StencilComposite` in this motion (`sub_14050bf90` `field_3f0`).
-            // An inactive (`Empty`) `StencilComposite` acts as an unmasked passthrough container.
+            // Find nearest active ancestor mask owner (`StencilComposite` or `Obj(WriteMask)`) in
+            // this motion (`sub_14050bf90` `field_3f0`). An inactive (`Empty`) `StencilComposite`
+            // acts as an unmasked passthrough container.
             let mut stencil_parent: Option<u16> = None;
             let mut sp_cur = layer.parent_rel;
             while sp_cur >= 0 {
                 let sp_idx = sp_cur as usize;
-                if layers[sp_idx].layer_type == LayerType::StencilComposite {
+                let sp_layer = &layers[sp_idx];
+                let is_mask_owner = sp_layer.layer_type == LayerType::StencilComposite
+                    || (sp_layer.layer_type == LayerType::Obj
+                        && sp_layer.stencil_type == StencilType::WriteMask);
+                if is_mask_owner {
                     if self.draw_scratch[draw_base + sp_idx].active {
                         stencil_parent = u16::try_from(sp_idx).ok();
                     }
                     break;
                 }
-                sp_cur = layers[sp_idx].parent_rel;
+                sp_cur = sp_layer.parent_rel;
             }
 
             // Stage per-layer draw/recursion data for Pass 2 back-to-front emission (`sub_14050bf90`).
@@ -1647,14 +1650,36 @@ impl<'a> MotionPlayer<'a> {
                     active: true,
                     layer_time,
                     sample,
-                    mask_op: layer_mask_op,
                     stencil_parent,
+                    use_mask_child: None,
                     ffd_count: ffd_count as u8,
                     ffd_indices,
                 };
             }
 
             i += 1;
+        }
+
+        // Link active `StencilComposite(UseMask)` layers directly under a `LayerType::Motion`
+        // parent (e.g. E-mote `all_parts/タイムライン構造 [0] 全体構造` -> `[1] stencil(UseMask)`)
+        // so the parent draws color+stencil and its `UseMask` child clips strictly to the parent's
+        // pixel-perfect alpha silhouette.
+        for idx in 0..layer_count {
+            let l = &layers[idx];
+            if l.layer_type == LayerType::StencilComposite
+                && l.stencil_type == StencilType::UseMask
+                && self.draw_scratch[draw_base + idx].active
+                && l.parent_rel >= 0
+            {
+                let p = l.parent_rel as usize;
+                if layers[p].layer_type == LayerType::Motion
+                    && self.draw_scratch[draw_base + p].active
+                    && self.draw_scratch[draw_base + p].use_mask_child.is_none()
+                {
+                    self.draw_scratch[draw_base + p].use_mask_child = u16::try_from(idx).ok();
+                    self.draw_scratch[draw_base + idx].stencil_parent = u16::try_from(p).ok();
+                }
+            }
         }
 
         // Pass 2 (`sgre_steam.exe` `sub_14050bf90` @ `0x14050bf90` / `sub_14050c680`):
@@ -1692,16 +1717,24 @@ impl<'a> MotionPlayer<'a> {
 
             if layer.layer_type == LayerType::StencilComposite {
                 if layer.stencil_type == StencilType::WriteMask {
-                    // Emit stencil mask writer first (`PushMask`), then all active children
-                    // clipped to it (`UseMask`), then `PopMask`. If the mask itself has no icon
-                    // at this frame, nothing can pass the stencil test so its children are skipped.
-                    let wrote_mask = if mode != EvalMode::AnchorsOnly
+                    // UI wipe mask (`MSGWIN/show`, `name/wipe_S_show`, `titlelogo/show`):
+                    // Open stencil-only write scope (`PushMask`), draw mask icon without color,
+                    // switch to stencil test (`UseMask`), draw active descendants, then `PopMask`.
+                    let has_mask_icon = mode != EvalMode::AnchorsOnly
+                        && slot
+                            .sample
+                            .icon_idx
+                            .and_then(|idx| self.data.icons.get(idx as usize))
+                            .and_then(|ic| self.data.atlases.get(ic.atlas_index as usize))
+                            .is_some_and(|a| a.width > 0 && a.height > 0);
+                    if has_mask_icon
                         && let Some(icon_idx) = slot.sample.icon_idx
                         && let Some(icon) = self.data.icons.get(icon_idx as usize)
                         && let Some(atlas) = self.data.atlases.get(icon.atlas_index as usize)
-                        && atlas.width > 0
-                        && atlas.height > 0
                     {
+                        if let Some(dl) = draw_list.as_deref_mut() {
+                            dl.push_mask_op(MaskOp::PushMask);
+                        }
                         let bounds = emit_icon_geometry(
                             self.data,
                             icon,
@@ -1715,18 +1748,16 @@ impl<'a> MotionPlayer<'a> {
                             st.color_tint,
                             st.color_mul,
                             st.color_add,
-                            MaskOp::PushMask,
+                            MaskOp::None,
                             st.clip_rect,
                             &self.ffd_pool,
                             &slot.ffd_indices[..slot.ffd_count as usize],
                             draw_list.as_deref_mut(),
                         );
                         self.eval_pool[eval_base + i].bounds = bounds;
-                        true
-                    } else {
-                        false
-                    };
-                    if wrote_mask {
+                        if let Some(dl) = draw_list.as_deref_mut() {
+                            dl.push_mask_op(MaskOp::UseMask);
+                        }
                         let parent_u16 = i as u16;
                         for cpos in 0..order_len {
                             let Some(ci) = resolve_order_idx(cpos) else {
@@ -1741,7 +1772,9 @@ impl<'a> MotionPlayer<'a> {
                                 eval_base,
                                 ci,
                                 cslot,
-                                MaskOp::UseMask,
+                                MaskOp::None,
+                                motion_is_param,
+                                clock_time,
                                 depth,
                                 mode,
                                 draw_list.as_deref_mut(),
@@ -1752,8 +1785,8 @@ impl<'a> MotionPlayer<'a> {
                         }
                     }
                 } else {
-                    // Non-WriteMask `StencilComposite` container (e.g. E-mote `stencil` wrapper):
-                    // emit active descendants in back-to-front order without emitting a mask quad.
+                    // Non-WriteMask `StencilComposite` container whose parent was not a `Motion`:
+                    // emit active descendants in back-to-front order.
                     let parent_u16 = i as u16;
                     for cpos in 0..order_len {
                         let Some(ci) = resolve_order_idx(cpos) else {
@@ -1768,11 +1801,133 @@ impl<'a> MotionPlayer<'a> {
                             eval_base,
                             ci,
                             cslot,
-                            cslot.mask_op,
+                            MaskOp::None,
+                            motion_is_param,
+                            clock_time,
                             depth,
                             mode,
                             draw_list.as_deref_mut(),
                         );
+                    }
+                }
+                continue;
+            }
+
+            if layer.layer_type == LayerType::Obj && layer.stencil_type == StencilType::WriteMask {
+                // Visible E-mote sprite that also writes stencil for its children (e.g.
+                // `body_parts/全身変形基礎 [22, 105, 129]` sleeve/arm shadows).
+                if let Some(dl) = draw_list.as_deref_mut() {
+                    dl.push_mask_op(MaskOp::PushColorMask);
+                }
+                self.emit_single_layer_draw(
+                    layers,
+                    eval_base,
+                    i,
+                    slot,
+                    MaskOp::None,
+                    motion_is_param,
+                    clock_time,
+                    depth,
+                    mode,
+                    draw_list.as_deref_mut(),
+                );
+                if let Some(dl) = draw_list.as_deref_mut() {
+                    dl.push_mask_op(MaskOp::UseMask);
+                }
+                let parent_u16 = i as u16;
+                for cpos in 0..order_len {
+                    let Some(ci) = resolve_order_idx(cpos) else {
+                        continue;
+                    };
+                    let cslot = self.draw_scratch[draw_base + ci];
+                    if !cslot.active || cslot.stencil_parent != Some(parent_u16) {
+                        continue;
+                    }
+                    self.emit_single_layer_draw(
+                        layers,
+                        eval_base,
+                        ci,
+                        cslot,
+                        MaskOp::None,
+                        motion_is_param,
+                        clock_time,
+                        depth,
+                        mode,
+                        draw_list.as_deref_mut(),
+                    );
+                }
+                if let Some(dl) = draw_list.as_deref_mut() {
+                    dl.push_mask_op(MaskOp::PopMask);
+                }
+                continue;
+            }
+
+            if let Some(mask_child_u16) = slot.use_mask_child {
+                // E-mote parent-alpha silhouette clip (`all_parts/タイムライン構造 [0] 全体構造`
+                // -> `[1] stencil(UseMask)`): draw the parent motion in color + stencil write
+                // (Z-sorted internally), then switch to `UseMask` and draw the child halftone /
+                // shading layers strictly inside the silhouette. If the `UseMask` child emits no
+                // commands on this frame (e.g. inactive `all_parts/全体構造 [10]/[35]` or
+                // `head_parts/頭部全体変形 [19]`), unwrap the empty scope so outer Z-sorting can
+                // freely interleave submotions (e.g. back hair behind shirt collar).
+                let push_idx = draw_list.as_deref().map(|dl| dl.commands().len());
+                if let Some(dl) = draw_list.as_deref_mut() {
+                    dl.push_mask_op(MaskOp::PushColorMask);
+                }
+                let body_start = draw_list.as_deref().map_or(0, |dl| dl.commands().len());
+                self.emit_single_layer_draw(
+                    layers,
+                    eval_base,
+                    i,
+                    slot,
+                    MaskOp::None,
+                    motion_is_param,
+                    clock_time,
+                    depth,
+                    mode,
+                    draw_list.as_deref_mut(),
+                );
+                let use_idx = draw_list.as_deref().map(|dl| dl.commands().len());
+                if let Some(dl) = draw_list.as_deref_mut() {
+                    dl.push_mask_op(MaskOp::UseMask);
+                }
+                let masked_start = draw_list.as_deref().map_or(0, |dl| dl.commands().len());
+                for cpos in 0..order_len {
+                    let Some(ci) = resolve_order_idx(cpos) else {
+                        continue;
+                    };
+                    let cslot = self.draw_scratch[draw_base + ci];
+                    if !cslot.active || cslot.stencil_parent != Some(mask_child_u16) {
+                        continue;
+                    }
+                    self.emit_single_layer_draw(
+                        layers,
+                        eval_base,
+                        ci,
+                        cslot,
+                        MaskOp::None,
+                        motion_is_param,
+                        clock_time,
+                        depth,
+                        mode,
+                        draw_list.as_deref_mut(),
+                    );
+                }
+                if let Some(dl) = draw_list.as_deref_mut() {
+                    let end = dl.commands().len();
+                    if end > masked_start
+                        && let Some(ui) = use_idx
+                    {
+                        // Non-empty `UseMask` section: sort body and masked sections independently
+                        // around `UseMask`, then close with `PopMask`.
+                        dl.sort_subslice_by_z_back_to_front(body_start, ui);
+                        dl.sort_subslice_by_z_back_to_front(masked_start, end);
+                        dl.push_mask_op(MaskOp::PopMask);
+                    } else if let (Some(pi), Some(ui)) = (push_idx, use_idx) {
+                        // Empty `UseMask` section: remove `UseMask` and `PushColorMask` so outer
+                        // Z-sorting interleaves this motion's commands freely with siblings.
+                        dl.remove_state_only_at(ui);
+                        dl.remove_state_only_at(pi);
                     }
                 }
                 continue;
@@ -1783,7 +1938,9 @@ impl<'a> MotionPlayer<'a> {
                 eval_base,
                 i,
                 slot,
-                slot.mask_op,
+                MaskOp::None,
+                motion_is_param,
+                clock_time,
                 depth,
                 mode,
                 draw_list.as_deref_mut(),
@@ -1806,6 +1963,8 @@ impl<'a> MotionPlayer<'a> {
         i: usize,
         slot: EvalDrawSlot,
         effective_mask_op: MaskOp,
+        parent_is_param: bool,
+        clock_time: f32,
         depth: usize,
         mode: EvalMode,
         mut draw_list: Option<&mut DrawList>,
@@ -1850,10 +2009,22 @@ impl<'a> MotionPlayer<'a> {
             && let Some(child_motion_idx) = slot.sample.nested_motion_idx
         {
             let child_mdef = &self.data.motions[child_motion_idx as usize];
-            let raw_child_time = (slot.layer_time - slot.sample.keyframe_start_time)
-                + slot.sample.nested_time_offset;
-            let wrapped_child_time = wrap_child_motion_time(child_mdef, raw_child_time);
+            // When the parent motion/layer is parameterized (e.g. `MSGWIN/name_on` -> `namewin`
+            // -> `name_show`), `slot.layer_time` is a selector index rather than elapsed time;
+            // propagate the ancestor's running `clock_time` so non-parameterized sub-animations
+            // (`name/wipe_S_show`, `MSGWIN/wait`) animate instead of freezing at `t = 0`.
+            let raw_child_clock = if parent_is_param || layer.parameterize.is_some() {
+                clock_time + slot.sample.nested_time_offset
+            } else {
+                (slot.layer_time - slot.sample.keyframe_start_time) + slot.sample.nested_time_offset
+            };
+            let wrapped_child_time = wrap_child_motion_time(child_mdef, raw_child_clock);
             let child_time = self.effective_motion_time(child_motion_idx, wrapped_child_time);
+            let child_clock = if child_mdef.parameterize.is_some() {
+                raw_child_clock.max(0.0)
+            } else {
+                wrapped_child_time
+            };
 
             let child_ctx = ParentContext {
                 mat: st.mat,
@@ -1863,26 +2034,19 @@ impl<'a> MotionPlayer<'a> {
                 color_mul: st.color_mul,
                 color_add: st.color_add,
                 clip_rect: st.clip_rect,
-                mask_mode: effective_mask_op,
                 ffd_count: slot.ffd_count as usize,
                 ffd_indices: slot.ffd_indices,
             };
             self.eval_motion_recursive(
                 child_motion_idx,
                 child_time,
+                child_clock,
                 child_ctx,
                 false,
                 depth + 1,
                 mode,
-                draw_list.as_deref_mut(),
+                draw_list,
             );
-        }
-
-        if layer.stencil_type == StencilType::UseMask
-            && layer.layer_type == LayerType::Motion
-            && let Some(dl) = draw_list
-        {
-            dl.push_mask_op(MaskOp::PopMask);
         }
     }
 }
@@ -2921,9 +3085,10 @@ fn sample_variable_track(kfs: &[crate::model::VariableKeyframe], time: f32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::DrawPrimitive;
     use crate::model::{
-        AtlasRef, CharaDef, EasingCurve, IconDef, KeyframeCurves, MotionDef, ParameterDef,
-        RangeU32, ScreenSize, SplineKnot, SplineSegment,
+        AtlasRef, CharaDef, EasingCurve, IconDef, KeyframeCurves, MotionDef, NestedMotionRef,
+        ParameterDef, RangeU32, ScreenSize, SplineKnot, SplineSegment,
     };
     use m2_media::{ChunkRef, TileFormat};
 
@@ -4271,17 +4436,32 @@ mod tests {
             .unwrap();
         let mut dl = DrawList::new();
 
-        // At t = 2.0: stencil mask is active (`PushMask` -> `UseMask` -> `PopMask` at z=5),
+        // Verify `KeyframeKind` raw encoding matches `sgre_steam.exe` `sub_1405156c0`
+        // (`0 = Empty`, `2 = Step/Static`, `3 = Interpolated`).
+        assert_eq!(KeyframeKind::from_raw(0), KeyframeKind::Empty);
+        assert_eq!(KeyframeKind::from_raw(2), KeyframeKind::Step);
+        assert_eq!(KeyframeKind::from_raw(3), KeyframeKind::Interpolated);
+        assert_eq!(KeyframeKind::Step.raw(), 2);
+        assert_eq!(KeyframeKind::Interpolated.raw(), 3);
+
+        // At t = 2.0: stencil mask is active (`StateOnly(PushMask)` -> mask_geom ->
+        // `StateOnly(UseMask)` -> child_geom -> `StateOnly(PopMask)` at z=5),
         // followed by `front_obj` at z=20 (sorted back-to-front by ascending Z).
         player.set_frame(2.0);
         player.evaluate(&mut dl);
         let cmds = dl.commands();
-        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds.len(), 6);
+        assert_eq!(cmds[0].primitive, DrawPrimitive::StateOnly);
         assert_eq!(cmds[0].mask_op, MaskOp::PushMask);
-        assert_eq!(cmds[1].mask_op, MaskOp::UseMask);
-        assert_eq!(cmds[2].mask_op, MaskOp::PopMask);
-        assert_eq!(cmds[3].mask_op, MaskOp::None);
-        assert!(cmds[1].z < cmds[3].z);
+        assert_eq!(cmds[1].primitive, DrawPrimitive::Quad);
+        assert_eq!(cmds[2].primitive, DrawPrimitive::StateOnly);
+        assert_eq!(cmds[2].mask_op, MaskOp::UseMask);
+        assert_eq!(cmds[3].primitive, DrawPrimitive::Quad);
+        assert_eq!(cmds[4].primitive, DrawPrimitive::StateOnly);
+        assert_eq!(cmds[4].mask_op, MaskOp::PopMask);
+        assert_eq!(cmds[5].primitive, DrawPrimitive::Quad);
+        assert_eq!(cmds[5].mask_op, MaskOp::None);
+        assert!(cmds[3].z < cmds[5].z);
 
         // At t = 10.0 (`last_time`): stencil mask is `Empty` (passthrough), both `back_window`
         // (z=5) and `front_obj` (z=20) hold their final active keyframes before the end sentinel
@@ -4294,5 +4474,224 @@ mod tests {
         assert_eq!(cmds[1].mask_op, MaskOp::None);
         assert!((cmds[0].z - 5.0).abs() < 1e-3);
         assert!((cmds[1].z - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parameterized_parent_propagates_clock_to_child_animation() {
+        let mut data = make_synthetic_motion();
+        let icon_idx = 0u32;
+        let make_kf = |time: f32,
+                       kind: KeyframeKind,
+                       icon: Option<u32>,
+                       nested: Option<NestedMotionRef>,
+                       opa: f32| Keyframe {
+            time,
+            kind,
+            mask: 0,
+            icon_idx: icon,
+            nested_motion: nested,
+            nested_ctrl: crate::model::NestedMotionCtrl::default(),
+            origin: [0.0, 0.0],
+            coord: [0.0, 0.0, 0.0],
+            flip: [false, false],
+            angle_deg: 0.0,
+            zoom: [1.0, 1.0],
+            slant: [0.0, 0.0],
+            opacity: opa,
+            colors: [0x8080_80ff; 4],
+            uniform_color: true,
+            color_weight: 0x8080_80ff,
+            blend: BlendMode::Normal,
+            raw_bm: 0x10,
+            time_interval: 0,
+            curves: KeyframeCurves::LINEAR,
+            bezier_patch_idx: None,
+            coord_path_idx: None,
+        };
+
+        // Child animation `child_fade` (`last_time=30`): fades opacity 255 -> 0 across t=10..20.
+        let child_m_idx = data.motions.len() as u32;
+        let c_kf_start = data.keyframes.len() as u32;
+        data.keyframes.push(make_kf(
+            0.0,
+            KeyframeKind::Step,
+            Some(icon_idx),
+            None,
+            255.0,
+        ));
+        data.keyframes.push(make_kf(
+            10.0,
+            KeyframeKind::Interpolated,
+            Some(icon_idx),
+            None,
+            255.0,
+        ));
+        data.keyframes
+            .push(make_kf(20.0, KeyframeKind::Step, Some(icon_idx), None, 0.0));
+        data.keyframes
+            .push(make_kf(30.0, KeyframeKind::Empty, None, None, 255.0));
+        let c_layer_start = data.layers.len() as u32;
+        data.layers.push(LayerDef {
+            label: "flash".to_owned(),
+            uid: None,
+            layer_type: LayerType::Obj,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 1,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(c_kf_start, 4),
+        });
+        data.motions.push(MotionDef {
+            name: "child_fade".to_owned(),
+            last_time: 30.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(c_layer_start, 1),
+            parameters: RangeU32::EMPTY,
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+
+        // Parameterized selector `selector` (`param = "vis"`, `0=Empty`, `1=child_fade`).
+        let sel_m_idx = data.motions.len() as u32;
+        let sel_p_start = data.parameters.len() as u32;
+        data.parameters.push(ParameterDef {
+            id: "vis".to_owned(),
+            range_begin: 0.0,
+            range_end: 1.0,
+            division: 1.0,
+            discretization: true,
+            enabled: true,
+        });
+        let s_kf_start = data.keyframes.len() as u32;
+        data.keyframes
+            .push(make_kf(0.0, KeyframeKind::Empty, None, None, 255.0));
+        data.keyframes.push(make_kf(
+            1.0,
+            KeyframeKind::Step,
+            None,
+            Some(NestedMotionRef {
+                chara_idx: 0,
+                motion_idx: child_m_idx,
+            }),
+            255.0,
+        ));
+        data.keyframes
+            .push(make_kf(2.0, KeyframeKind::Empty, None, None, 255.0));
+        let s_layer_start = data.layers.len() as u32;
+        data.layers.push(LayerDef {
+            label: "sel_layer".to_owned(),
+            uid: None,
+            layer_type: LayerType::Motion,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 1,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(s_kf_start, 3),
+        });
+        data.motions.push(MotionDef {
+            name: "selector".to_owned(),
+            last_time: 2.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: Some(0),
+            layers: RangeU32::new(s_layer_start, 1),
+            parameters: RangeU32::new(sel_p_start, 1),
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+
+        // Root `host_anim` (`last_time=60`): activates `selector` at t=20.
+        let root_m_idx = data.motions.len() as u32;
+        let r_kf_start = data.keyframes.len() as u32;
+        data.keyframes
+            .push(make_kf(0.0, KeyframeKind::Empty, None, None, 255.0));
+        data.keyframes.push(make_kf(
+            20.0,
+            KeyframeKind::Step,
+            None,
+            Some(NestedMotionRef {
+                chara_idx: 0,
+                motion_idx: sel_m_idx,
+            }),
+            255.0,
+        ));
+        data.keyframes
+            .push(make_kf(60.0, KeyframeKind::Empty, None, None, 255.0));
+        let r_layer_start = data.layers.len() as u32;
+        data.layers.push(LayerDef {
+            label: "sel_host".to_owned(),
+            uid: None,
+            layer_type: LayerType::Motion,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 1,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(r_kf_start, 3),
+        });
+        data.motions.push(MotionDef {
+            name: "host_anim".to_owned(),
+            last_time: 60.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(r_layer_start, 1),
+            parameters: RangeU32::EMPTY,
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+        data.charas[0].motions = RangeU32::new(0, root_m_idx + 1);
+
+        let mut player = MotionPlayer::new(&data);
+        player.set_variable("vis", 1.0);
+        player
+            .play_chara("ui", "host_anim", PlayFlags::NONE)
+            .unwrap();
+        let mut dl = DrawList::new();
+
+        // At root t=25 -> child_clock = 5.0: flash is opaque (opa=255 -> alpha=1.0).
+        player.set_frame(25.0);
+        player.evaluate(&mut dl);
+        assert_eq!(dl.commands().len(), 1);
+        assert!((dl.vertices()[0].color[3] - 1.0).abs() < 1e-3);
+
+        // At root t=35 -> child_clock = 15.0: midpoint of interpolated fade (alpha ~0.5).
+        player.set_frame(35.0);
+        player.evaluate(&mut dl);
+        assert_eq!(dl.commands().len(), 1);
+        assert!((dl.vertices()[0].color[3] - 0.5).abs() < 0.05);
+
+        // At root t=45 -> child_clock = 25.0: flash has faded to 0 and is skipped.
+        player.set_frame(45.0);
+        player.evaluate(&mut dl);
+        assert!(dl.is_empty());
     }
 }

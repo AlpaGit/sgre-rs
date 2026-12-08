@@ -8,7 +8,8 @@ use m2_motion::{DrawList, DrawPrimitive, MaskOp};
 
 use crate::error::{RenderError, Result};
 use crate::pipeline::{
-    DynamicMeshBuffers, GpuVertex, PipelineSet, STENCIL_FORMAT, SpritePipelineKind, TextureSwizzle,
+    DynamicMeshBuffers, GpuVertex, PipelineSet, STENCIL_FORMAT, SpritePipelineKind, StencilMode,
+    TextureSwizzle,
 };
 use crate::text::{TextQuadBatchItem, TextRenderer, unpack_argb_opaque_default};
 use crate::texture::{DEFAULT_VRAM_BUDGET_BYTES, GpuTextureCache};
@@ -45,7 +46,7 @@ pub struct FrameStats {
 /// One queued GPU draw call emitted during scene traversal.
 struct DrawBatch {
     pipeline: SpritePipelineKind,
-    masked: bool,
+    stencil: StencilMode,
     stencil_ref: u32,
     tex_id: u64,
     bind_group: wgpu::BindGroup,
@@ -436,6 +437,46 @@ impl Renderer {
         self.submit_and_readback_offscreen(width, height, virtual_w, virtual_h, out_rgba)
     }
 
+    /// Renders `scene` into the offscreen GPU render target and waits for GPU completion WITHOUT
+    /// copying pixels back to CPU memory (useful for measuring true live interactive GPU frame
+    /// time / FPS without synchronous PCIe readback overhead).
+    ///
+    /// # Errors
+    /// Returns an error if `width` or `height` is zero.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_scene_offscreen_gpu(
+        &mut self,
+        scene: &SceneGraph,
+        vfs: &mut Vfs,
+        width: u32,
+        height: u32,
+    ) -> Result<FrameStats> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidDimensions(
+                "offscreen dimensions must be non-zero",
+            ));
+        }
+        let virtual_w = if scene.width > 0 {
+            scene.width as f32
+        } else {
+            VIRTUAL_WIDTH
+        };
+        let virtual_h = if scene.height > 0 {
+            scene.height as f32
+        } else {
+            VIRTUAL_HEIGHT
+        };
+
+        self.ensure_offscreen_target(width, height);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.vertices.clear();
+        self.indices.clear();
+        self.batches.clear();
+        self.build_scene_batches(scene, vfs, virtual_w, virtual_h);
+
+        self.submit_offscreen_gpu_only(width, height, virtual_w, virtual_h)
+    }
+
     /// Renders a pre-evaluated [`DrawList`] (for example a standalone E-mote rig with custom
     /// Velvety physics) over an optional PSB background image to an offscreen RGBA8 buffer.
     ///
@@ -459,6 +500,60 @@ impl Renderer {
             ));
         }
         self.ensure_offscreen_target(width, height);
+        self.build_draw_list_batches(
+            atlas_key,
+            draw_list,
+            background_image_path,
+            vfs,
+            width,
+            height,
+        );
+        self.submit_and_readback_offscreen(width, height, width as f32, height as f32, out_rgba)
+    }
+
+    /// Renders a pre-evaluated [`DrawList`] over an optional PSB background image to the offscreen
+    /// GPU render target and waits for GPU completion WITHOUT CPU readback.
+    ///
+    /// # Errors
+    /// Returns an error if dimensions are zero.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_draw_list_offscreen_gpu(
+        &mut self,
+        atlas_key: &str,
+        draw_list: &DrawList,
+        background_image_path: Option<&str>,
+        vfs: &mut Vfs,
+        width: u32,
+        height: u32,
+    ) -> Result<FrameStats> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidDimensions(
+                "offscreen dimensions must be non-zero",
+            ));
+        }
+        self.ensure_offscreen_target(width, height);
+        self.build_draw_list_batches(
+            atlas_key,
+            draw_list,
+            background_image_path,
+            vfs,
+            width,
+            height,
+        );
+        self.submit_offscreen_gpu_only(width, height, width as f32, height as f32)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_draw_list_batches(
+        &mut self,
+        atlas_key: &str,
+        draw_list: &DrawList,
+        background_image_path: Option<&str>,
+        vfs: &mut Vfs,
+        width: u32,
+        height: u32,
+    ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.vertices.clear();
         self.indices.clear();
@@ -466,6 +561,34 @@ impl Renderer {
 
         let world = WorldState::default();
         if let Some(bg_path) = background_image_path {
+            let frame = self.frame_counter;
+            let bg_dims = self
+                .textures
+                .get_or_load_psb_image(
+                    bg_path,
+                    vfs,
+                    &self.device,
+                    &self.queue,
+                    &self.pipelines.sprite_bgl,
+                    &self.pipelines.sampler_linear,
+                    frame,
+                )
+                .map(|img| (img.width as f32, img.height as f32));
+            let (bg_scale, bg_tx, bg_ty) = match bg_dims {
+                Some((bw, bh)) if bw > 0.0 && bh > 0.0 => {
+                    let s = ((width as f32) / bw).max((height as f32) / bh);
+                    (
+                        s,
+                        ((width as f32) - bw * s) * 0.5,
+                        ((height as f32) - bh * s) * 0.5,
+                    )
+                }
+                _ => (1.0, 0.0, 0.0),
+            };
+            let bg_world = WorldState {
+                mat: [bg_scale, 0.0, bg_tx, 0.0, bg_scale, bg_ty],
+                ..world
+            };
             let fake_layer = LayerNode {
                 id: 0,
                 kind: LayerKind::Picture,
@@ -494,7 +617,7 @@ impl Renderer {
                 resource_path: Some(bg_path.to_owned()),
                 movie_id: None,
             };
-            self.emit_picture_layer(&fake_layer, world, vfs);
+            self.emit_picture_layer(&fake_layer, bg_world, vfs);
         }
 
         let mut stencil_gen = 0u32;
@@ -507,8 +630,6 @@ impl Renderer {
             &mut stencil_gen,
             vfs,
         );
-
-        self.submit_and_readback_offscreen(width, height, width as f32, height as f32, out_rgba)
     }
 
     fn build_scene_batches(
@@ -770,7 +891,15 @@ impl Renderer {
         ];
         let tex_id = self.textures.white_tex.id;
         let bg = self.textures.white_tex.bind_group.clone();
-        self.push_quad_batch(pipeline, false, 0, tex_id, bg, world.clip, verts);
+        self.push_quad_batch(
+            pipeline,
+            StencilMode::Always,
+            0,
+            tex_id,
+            bg,
+            world.clip,
+            verts,
+        );
     }
 
     fn emit_picture_layer(&mut self, layer: &LayerNode, world: WorldState, vfs: &mut Vfs) {
@@ -905,7 +1034,15 @@ impl Renderer {
                     flags,
                 },
             ];
-            self.push_quad_batch(pipeline, false, 0, t.tex_id, t.bg, world.clip, verts);
+            self.push_quad_batch(
+                pipeline,
+                StencilMode::Always,
+                0,
+                t.tex_id,
+                t.bg,
+                world.clip,
+                verts,
+            );
         }
     }
 
@@ -978,7 +1115,15 @@ impl Renderer {
         } else {
             SpritePipelineKind::Normal
         };
-        self.push_quad_batch(pipeline, false, 0, tex_id, bg, world.clip, verts);
+        self.push_quad_batch(
+            pipeline,
+            StencilMode::Always,
+            0,
+            tex_id,
+            bg,
+            world.clip,
+            verts,
+        );
     }
 
     fn emit_movie_node(&mut self, mv: &MovieNode, world: WorldState) {
@@ -1068,7 +1213,15 @@ impl Renderer {
         } else {
             SpritePipelineKind::Normal
         };
-        self.push_quad_batch(pipeline, false, 0, tex_id, bg, mv_world.clip, verts);
+        self.push_quad_batch(
+            pipeline,
+            StencilMode::Always,
+            0,
+            tex_id,
+            bg,
+            mv_world.clip,
+            verts,
+        );
     }
 
     fn emit_motion_node(
@@ -1172,16 +1325,47 @@ impl Renderer {
             .map(|a| (a.id, a.swizzle, a.bind_group.clone()))
             .collect();
 
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        enum StencilScope {
+            WriteMaskOnly,
+            WriteColorAndMask,
+            TestMask,
+        }
+        const MAX_STENCIL_DEPTH: usize = 16;
+        let mut stencil_stack = [(StencilScope::WriteMaskOnly, 0u32); MAX_STENCIL_DEPTH];
+        let mut stencil_depth = 0usize;
+
         let src_verts = draw_list.vertices();
         let src_indices = draw_list.indices();
-        let mut writing_mask = false;
-        let mut active_mask_ref = 0u32;
 
         for cmd in draw_list.commands() {
             if cmd.primitive == DrawPrimitive::StateOnly {
-                if cmd.mask_op == MaskOp::PopMask {
-                    writing_mask = false;
-                    active_mask_ref = 0;
+                match cmd.mask_op {
+                    MaskOp::PushMask => {
+                        *stencil_gen = (*stencil_gen).saturating_add(1).min(255);
+                        if stencil_depth < MAX_STENCIL_DEPTH {
+                            stencil_stack[stencil_depth] =
+                                (StencilScope::WriteMaskOnly, *stencil_gen);
+                            stencil_depth += 1;
+                        }
+                    }
+                    MaskOp::PushColorMask => {
+                        *stencil_gen = (*stencil_gen).saturating_add(1).min(255);
+                        if stencil_depth < MAX_STENCIL_DEPTH {
+                            stencil_stack[stencil_depth] =
+                                (StencilScope::WriteColorAndMask, *stencil_gen);
+                            stencil_depth += 1;
+                        }
+                    }
+                    MaskOp::UseMask => {
+                        if stencil_depth > 0 {
+                            stencil_stack[stencil_depth - 1].0 = StencilScope::TestMask;
+                        }
+                    }
+                    MaskOp::PopMask => {
+                        stencil_depth = stencil_depth.saturating_sub(1);
+                    }
+                    MaskOp::None => {}
                 }
                 continue;
             }
@@ -1192,28 +1376,67 @@ impl Renderer {
                 continue;
             };
 
-            let (pipeline, premul, masked, sref) = match cmd.mask_op {
+            let (pipeline, premul, stencil_mode, sref) = match cmd.mask_op {
                 MaskOp::PushMask => {
-                    if !writing_mask {
-                        *stencil_gen = (*stencil_gen).saturating_add(1).min(255);
-                        active_mask_ref = *stencil_gen;
-                        writing_mask = true;
+                    *stencil_gen = (*stencil_gen).saturating_add(1).min(255);
+                    if stencil_depth < MAX_STENCIL_DEPTH {
+                        stencil_stack[stencil_depth] = (StencilScope::WriteMaskOnly, *stencil_gen);
+                        stencil_depth += 1;
                     }
-                    (SpritePipelineKind::MaskWrite, 0, false, active_mask_ref)
+                    (
+                        SpritePipelineKind::MaskWrite,
+                        0,
+                        StencilMode::WriteReplace,
+                        *stencil_gen,
+                    )
+                }
+                MaskOp::PushColorMask => {
+                    *stencil_gen = (*stencil_gen).saturating_add(1).min(255);
+                    if stencil_depth < MAX_STENCIL_DEPTH {
+                        stencil_stack[stencil_depth] =
+                            (StencilScope::WriteColorAndMask, *stencil_gen);
+                        stencil_depth += 1;
+                    }
+                    let (pk, pm) = SpritePipelineKind::from_blend(cmd.blend);
+                    (pk, pm, StencilMode::WriteReplace, *stencil_gen)
                 }
                 MaskOp::UseMask => {
-                    writing_mask = false;
                     let (pk, pm) = SpritePipelineKind::from_blend(cmd.blend);
-                    if active_mask_ref > 0 {
-                        (pk, pm, true, active_mask_ref)
+                    if stencil_depth > 0 {
+                        stencil_stack[stencil_depth - 1].0 = StencilScope::TestMask;
+                        (
+                            pk,
+                            pm,
+                            StencilMode::TestMask,
+                            stencil_stack[stencil_depth - 1].1,
+                        )
                     } else {
-                        (pk, pm, false, 0)
+                        (pk, pm, StencilMode::Always, 0)
                     }
                 }
                 MaskOp::None | MaskOp::PopMask => {
-                    writing_mask = false;
-                    let (pk, pm) = SpritePipelineKind::from_blend(cmd.blend);
-                    (pk, pm, false, 0)
+                    if stencil_depth > 0 {
+                        let (scope, ref_val) = stencil_stack[stencil_depth - 1];
+                        match scope {
+                            StencilScope::WriteMaskOnly => (
+                                SpritePipelineKind::MaskWrite,
+                                0,
+                                StencilMode::WriteReplace,
+                                ref_val,
+                            ),
+                            StencilScope::WriteColorAndMask => {
+                                let (pk, pm) = SpritePipelineKind::from_blend(cmd.blend);
+                                (pk, pm, StencilMode::WriteReplace, ref_val)
+                            }
+                            StencilScope::TestMask => {
+                                let (pk, pm) = SpritePipelineKind::from_blend(cmd.blend);
+                                (pk, pm, StencilMode::TestMask, ref_val)
+                            }
+                        }
+                    } else {
+                        let (pk, pm) = SpritePipelineKind::from_blend(cmd.blend);
+                        (pk, pm, StencilMode::Always, 0)
+                    }
                 }
             };
 
@@ -1270,7 +1493,7 @@ impl Renderer {
 
             self.push_or_merge_batch(
                 pipeline,
-                masked,
+                stencil_mode,
                 sref,
                 *tex_id,
                 bg.clone(),
@@ -1323,7 +1546,7 @@ impl Renderer {
         for item in &quads {
             self.push_quad_batch(
                 SpritePipelineKind::Normal,
-                false,
+                StencilMode::Always,
                 0,
                 item.tex_id,
                 item.bind_group.clone(),
@@ -1339,7 +1562,7 @@ impl Renderer {
     fn push_quad_batch(
         &mut self,
         pipeline: SpritePipelineKind,
-        masked: bool,
+        stencil: StencilMode,
         stencil_ref: u32,
         tex_id: u64,
         bind_group: wgpu::BindGroup,
@@ -1353,7 +1576,7 @@ impl Renderer {
             .extend_from_slice(&[vbase, vbase + 1, vbase + 2, vbase, vbase + 2, vbase + 3]);
         self.push_or_merge_batch(
             pipeline,
-            masked,
+            stencil,
             stencil_ref,
             tex_id,
             bind_group,
@@ -1367,7 +1590,7 @@ impl Renderer {
     fn push_or_merge_batch(
         &mut self,
         pipeline: SpritePipelineKind,
-        masked: bool,
+        stencil: StencilMode,
         stencil_ref: u32,
         tex_id: u64,
         bind_group: wgpu::BindGroup,
@@ -1377,7 +1600,7 @@ impl Renderer {
     ) {
         if let Some(last) = self.batches.last_mut() {
             if last.pipeline == pipeline
-                && last.masked == masked
+                && last.stencil == stencil
                 && last.stencil_ref == stencil_ref
                 && last.clip_rect == clip_rect
                 && last.tex_id == tex_id
@@ -1389,7 +1612,7 @@ impl Renderer {
         }
         self.batches.push(DrawBatch {
             pipeline,
-            masked,
+            stencil,
             stencil_ref,
             tex_id,
             bind_group,
@@ -1518,7 +1741,7 @@ impl Renderer {
             wgpu::IndexFormat::Uint32,
         );
 
-        let mut cur_pipeline: Option<(SpritePipelineKind, bool)> = None;
+        let mut cur_pipeline: Option<(SpritePipelineKind, StencilMode)> = None;
         let mut cur_sref: Option<u32> = None;
         let mut cur_scissor: Option<[u32; 4]> = None;
 
@@ -1538,9 +1761,9 @@ impl Renderer {
                 pass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
                 cur_scissor = Some(sc);
             }
-            let pkey = (batch.pipeline, batch.masked);
+            let pkey = (batch.pipeline, batch.stencil);
             if cur_pipeline != Some(pkey) {
-                pass.set_pipeline(self.pipelines.select(batch.pipeline, batch.masked));
+                pass.set_pipeline(self.pipelines.select(batch.pipeline, batch.stencil));
                 cur_pipeline = Some(pkey);
             }
             if cur_sref != Some(batch.stencil_ref) {
@@ -1598,6 +1821,42 @@ impl Renderer {
             staging,
             padded_bytes_per_row: padded,
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_offscreen_gpu_only(
+        &mut self,
+        width: u32,
+        height: u32,
+        virtual_w: f32,
+        virtual_h: f32,
+    ) -> Result<FrameStats> {
+        self.ensure_stencil_target(width, height);
+        self.pipelines
+            .write_globals(&self.queue, virtual_w, virtual_h);
+        self.buffers
+            .upload(&self.device, &self.queue, &self.vertices, &self.indices);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("m2_offscreen_gpu_only_encoder"),
+            });
+        {
+            let Some(off) = &self.offscreen else {
+                return Err(RenderError::InvalidDimensions("offscreen target missing"));
+            };
+            self.encode_render_pass(&mut encoder, &off.view, width, height, virtual_w, virtual_h);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+
+        Ok(FrameStats {
+            draw_calls: self.batches.len(),
+            vertices: self.vertices.len(),
+            triangles: self.indices.len() / 3,
+            vram_used_bytes: self.textures.vram_used_bytes(),
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]

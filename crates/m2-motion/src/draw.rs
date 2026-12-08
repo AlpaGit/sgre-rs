@@ -144,11 +144,16 @@ impl BlendMode {
 /// `Copy` because it is a fieldless enum.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum MaskOp {
-    /// Ordinary unmasked draw call.
+    /// Ordinary unmasked draw call (or inherits the active stencil scope when inside one).
     None,
-    /// Draws geometry into the active mask buffer (stencil write / push mask level).
+    /// Draws geometry into the active mask buffer only (stencil write, color writes disabled).
     PushMask,
-    /// Draws geometry clipped against the currently active mask.
+    /// Opens a color+stencil mask scope: geometry draws visible color AND writes the stencil
+    /// reference where `alpha >= threshold` (used by E-mote `Obj(WriteMask)` and parents of
+    /// `StencilComposite(UseMask)` layers such as `all_parts/タイムライン構造`).
+    PushColorMask,
+    /// Switches the active mask scope to stencil-test mode (`reference <= stencil_buffer`) so
+    /// subsequent geometry is clipped strictly inside the pushed mask silhouette.
     UseMask,
     /// Pops the most recently pushed mask scope (emits no geometry when `index_count == 0`).
     PopMask,
@@ -373,6 +378,16 @@ impl DrawList {
         });
     }
 
+    /// Removes the `StateOnly` command at `idx` (used to unwrap a `PushColorMask` scope whose
+    /// `UseMask` section emitted zero commands so outer Z-sorting can freely interleave its
+    /// contents with sibling submotions).
+    #[inline]
+    pub(crate) fn remove_state_only_at(&mut self, idx: usize) {
+        if idx < self.commands.len() && self.commands[idx].primitive == DrawPrimitive::StateOnly {
+            self.commands.remove(idx);
+        }
+    }
+
     /// Sets the world Z depth on the most recently pushed [`DrawCommand`].
     #[inline]
     pub(crate) fn set_last_z(&mut self, z: f32) {
@@ -383,39 +398,58 @@ impl DrawList {
 
     /// Stable-sorts draw commands back-to-front by [`DrawCommand::z`] (ascending `z`, matching
     /// M2LIB/E-mote where larger `z` is closer to the camera, e.g. `追加パーツプレーン_le0..4`
-    /// at `176..172`), keeping `[PushMask .. PopMask]` stencil scopes intact as atomic groups.
+    /// at `176..172`), keeping `[PushMask|PushColorMask .. PopMask]` stencil scopes intact as
+    /// atomic groups.
     ///
     /// Fast-paths in O(N) with zero allocations when all commands share the same `z`.
     pub(crate) fn sort_by_z_back_to_front(&mut self) {
-        if self.commands.len() <= 1 {
+        self.sort_subslice_by_z_back_to_front(0, self.commands.len());
+    }
+
+    /// Stable-sorts `self.commands[start_idx..end_idx]` back-to-front by [`DrawCommand::z`],
+    /// keeping balanced `[PushMask|PushColorMask .. PopMask]` stencil scopes intact as atomic
+    /// groups.
+    pub(crate) fn sort_subslice_by_z_back_to_front(&mut self, start_idx: usize, end_idx: usize) {
+        let len = end_idx.min(self.commands.len());
+        if start_idx + 1 >= len {
             return;
         }
-        let first_z = self.commands[0].z;
-        if self.commands.iter().all(|c| c.z == first_z) {
+        let slice = &self.commands[start_idx..len];
+        let first_z = slice[0].z;
+        if slice.iter().all(|c| c.z == first_z) {
             return;
         }
 
-        // Group commands into atomic spans so stencil scopes (`PushMask .. PopMask`) stay contiguous.
-        // Built only when a motion uses non-uniform Z depths (e.g. E-mote rigs).
-        let mut groups: Vec<(f32, usize, usize)> = Vec::with_capacity(self.commands.len());
-        let mut i = 0usize;
-        while i < self.commands.len() {
+        // Group commands into atomic spans so balanced stencil scopes stay contiguous.
+        // Built only when a span uses non-uniform Z depths (e.g. E-mote rigs).
+        let mut groups: Vec<(f32, usize, usize)> = Vec::with_capacity(slice.len());
+        let mut i = start_idx;
+        while i < len {
             let start = i;
             let mut z = self.commands[i].z;
-            if self.commands[i].mask_op == MaskOp::PushMask {
+            let mut has_geom_z = self.commands[i].primitive != DrawPrimitive::StateOnly;
+            if matches!(
+                self.commands[i].mask_op,
+                MaskOp::PushMask | MaskOp::PushColorMask
+            ) {
+                // Find matching `PopMask`; only group atomically if balanced.
                 let mut depth = 1usize;
-                i += 1;
-                while i < self.commands.len() && depth > 0 {
-                    match self.commands[i].mask_op {
-                        MaskOp::PushMask => depth += 1,
+                let mut j = i + 1;
+                while j < len && depth > 0 {
+                    match self.commands[j].mask_op {
+                        MaskOp::PushMask | MaskOp::PushColorMask => depth += 1,
                         MaskOp::PopMask => depth -= 1,
-                        MaskOp::UseMask => {
-                            if z == 0.0 && self.commands[i].z != 0.0 {
-                                z = self.commands[i].z;
-                            }
-                        }
-                        MaskOp::None => {}
+                        MaskOp::UseMask | MaskOp::None => {}
                     }
+                    if !has_geom_z && self.commands[j].primitive != DrawPrimitive::StateOnly {
+                        z = self.commands[j].z;
+                        has_geom_z = true;
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    i = j;
+                } else {
                     i += 1;
                 }
             } else {
@@ -430,12 +464,12 @@ impl DrawList {
 
         groups.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        // Reorder commands according to the sorted groups.
-        let mut sorted: Vec<DrawCommand> = Vec::with_capacity(self.commands.len());
-        for &(_, start, end) in &groups {
-            sorted.extend_from_slice(&self.commands[start..end]);
+        // Reorder only `self.commands[start_idx..len]` according to the sorted groups.
+        let mut sorted: Vec<DrawCommand> = Vec::with_capacity(len - start_idx);
+        for &(_, s, e) in &groups {
+            sorted.extend_from_slice(&self.commands[s..e]);
         }
-        self.commands = sorted;
+        self.commands[start_idx..len].copy_from_slice(&sorted);
     }
 
     /// Begins a direct mesh write returning `(vertex_start, index_start)` for zero-copy vertex

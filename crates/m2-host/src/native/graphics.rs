@@ -119,6 +119,7 @@ pub fn register_graphics_classes(
     scene: Rc<RefCell<SceneGraph>>,
     vfs: Rc<RefCell<Vfs>>,
     psb_classes: PsbClasses,
+    raw_tex_hooks: Rc<RefCell<Vec<(u64, Value)>>>,
 ) {
     // 1. `LayerBase` (`0x140231410`)
     let layer_base_cls = build_layer_base_class(Rc::clone(&scene));
@@ -202,8 +203,13 @@ pub fn register_graphics_classes(
         .method("drawTextAlign", |_, _| Ok(Value::Null))
         .method("drawBlend2D", |_, _| Ok(Value::Null))
         .build();
-    let raw_tex_cls = build_raw_tex_class(Rc::clone(&layer_base_cls), Rc::clone(&scene));
-    let layer_raw_tex_cls = build_layer_raw_tex_class(Rc::clone(&raw_tex_cls), Rc::clone(&scene));
+    let raw_tex_cls = build_raw_tex_class(
+        Rc::clone(&layer_base_cls),
+        Rc::clone(&scene),
+        Rc::clone(&raw_tex_hooks),
+    );
+    let layer_raw_tex_cls =
+        build_layer_raw_tex_class(Rc::clone(&raw_tex_cls), Rc::clone(&scene), raw_tex_hooks);
 
     // 12. `FillRect` (`0x14004f0a0`), `Capture` (`0x14028eec0`), `Captured` (`0x14028f400`), `LayerCaptured` (`0x140063430`)
     let fill_rect_cls = build_fill_rect_class(Rc::clone(&layer_base_cls), Rc::clone(&scene));
@@ -2729,12 +2735,23 @@ fn build_raw_image_class(psb_classes: PsbClasses) -> ClassRef {
         .build()
 }
 
-fn build_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
+fn build_raw_tex_class(
+    base: ClassRef,
+    scene: Rc<RefCell<SceneGraph>>,
+    raw_tex_hooks: Rc<RefCell<Vec<(u64, Value)>>>,
+) -> ClassRef {
     let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
         .method("constructor", {
             let sc = s();
-            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::RawTex)
+            let hooks = raw_tex_hooks;
+            move |vm, args| {
+                let res = init_layer_instance(vm, &args, &sc, LayerKind::RawTex)?;
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    hooks.borrow_mut().push((id, args.this(vm).make_weakref()));
+                }
+                Ok(res)
+            }
         })
         .method("getWidth", {
             let sc = s();
@@ -2870,12 +2887,23 @@ fn build_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassR
         .build()
 }
 
-fn build_layer_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
+fn build_layer_raw_tex_class(
+    base: ClassRef,
+    scene: Rc<RefCell<SceneGraph>>,
+    raw_tex_hooks: Rc<RefCell<Vec<(u64, Value)>>>,
+) -> ClassRef {
     let s = || Rc::clone(&scene);
     NativeClassBuilder::derived(base)
         .method("constructor", {
             let sc = s();
-            move |vm, args| init_layer_instance(vm, &args, &sc, LayerKind::LayerRawTex)
+            let hooks = raw_tex_hooks;
+            move |vm, args| {
+                let res = init_layer_instance(vm, &args, &sc, LayerKind::LayerRawTex)?;
+                if let Some(id) = layer_id_of(args.this(vm)) {
+                    hooks.borrow_mut().push((id, args.this(vm).make_weakref()));
+                }
+                Ok(res)
+            }
         })
         .method("setRot", {
             let sc = s();

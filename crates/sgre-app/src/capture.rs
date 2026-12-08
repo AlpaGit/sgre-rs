@@ -60,8 +60,10 @@ pub fn run_headless_capture(
     host.boot().context("failed to boot script/main.nut")?;
 
     let mut rgba_buf = Vec::new();
-    let mut render_total_ms = 0.0f64;
-    let mut render_samples = 0u32;
+    let mut readback_total_ms = 0.0f64;
+    let mut readback_samples = 0u32;
+    let mut gpu_total_ms = 0.0f64;
+    let mut gpu_samples = 0u32;
 
     // ------------------------------------------------------------------------
     // Capture 1: Title screen (`sg_titlebg.webm` + `titlelogo` + `topmenu`)
@@ -98,8 +100,8 @@ pub fn run_headless_capture(
         .map(|m| m.id);
     if let Some(mid) = title_movie_id {
         let decoded =
-            video.decode_frames_blocking(mid, 1800, &mut renderer, Duration::from_secs(20));
-        eprintln!("[capture] title movie id={mid} decoded_1800f={decoded}");
+            video.decode_frames_blocking(mid, 600, &mut renderer, Duration::from_secs(20));
+        eprintln!("[capture] title movie id={mid} decoded_600f={decoded}");
     }
     for _ in 0..15 {
         host.step(FrameInput::default())?;
@@ -107,17 +109,33 @@ pub fn run_headless_capture(
     }
 
     log_scene_diagnostics("01_title", &host);
-    // Warm up GPU texture cache once, then time 10 frames for accurate steady-state ms/frame.
+    // Warm up GPU texture cache, measure 30 pure-GPU frames (no CPU readback), then read back PNG.
     {
         let sc = host.scene().borrow();
         let mut vfs = host.vfs().borrow_mut();
-        renderer.render_scene_to_rgba8(&sc, &mut vfs, CAPTURE_W, CAPTURE_H, &mut rgba_buf)?;
-        for _ in 0..10 {
+        renderer.render_scene_offscreen_gpu(&sc, &mut vfs, CAPTURE_W, CAPTURE_H)?;
+        let mut scene_gpu_ms = 0.0f64;
+        for _ in 0..30 {
             let t0 = Instant::now();
-            renderer.render_scene_to_rgba8(&sc, &mut vfs, CAPTURE_W, CAPTURE_H, &mut rgba_buf)?;
-            render_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            render_samples += 1;
+            renderer.render_scene_offscreen_gpu(&sc, &mut vfs, CAPTURE_W, CAPTURE_H)?;
+            scene_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
+        gpu_total_ms += scene_gpu_ms;
+        gpu_samples += 30;
+        let t0 = Instant::now();
+        let stats =
+            renderer.render_scene_to_rgba8(&sc, &mut vfs, CAPTURE_W, CAPTURE_H, &mut rgba_buf)?;
+        readback_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        readback_samples += 1;
+        eprintln!(
+            "[capture] 01_title stats: draws={} verts={} tris={} gpu={:.2} ms/f (~{:.0} FPS) vram={} MiB",
+            stats.draw_calls,
+            stats.vertices,
+            stats.triangles,
+            scene_gpu_ms / 30.0,
+            1000.0 / (scene_gpu_ms / 30.0).max(0.001),
+            stats.vram_used_bytes / (1024 * 1024)
+        );
     }
     let title_path = capture_dir.join("01_title.png");
     write_rgba8_png(&title_path, CAPTURE_W, CAPTURE_H, &rgba_buf)?;
@@ -177,6 +195,15 @@ pub fn run_headless_capture(
                 {
                     let sc = host.scene().borrow();
                     let mut vfs = host.vfs().borrow_mut();
+                    renderer.render_scene_offscreen_gpu(&sc, &mut vfs, CAPTURE_W, CAPTURE_H)?;
+                    let mut scene_gpu_ms = 0.0f64;
+                    for _ in 0..30 {
+                        let t0 = Instant::now();
+                        renderer.render_scene_offscreen_gpu(&sc, &mut vfs, CAPTURE_W, CAPTURE_H)?;
+                        scene_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    gpu_total_ms += scene_gpu_ms;
+                    gpu_samples += 30;
                     let t0 = Instant::now();
                     let stats = renderer.render_scene_to_rgba8(
                         &sc,
@@ -185,13 +212,15 @@ pub fn run_headless_capture(
                         CAPTURE_H,
                         &mut rgba_buf,
                     )?;
-                    render_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    render_samples += 1;
+                    readback_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    readback_samples += 1;
                     eprintln!(
-                        "[capture] 02_prologue stats: draws={} verts={} tris={} vram={} MiB",
+                        "[capture] 02_prologue stats: draws={} verts={} tris={} gpu={:.2} ms/f (~{:.0} FPS) vram={} MiB",
                         stats.draw_calls,
                         stats.vertices,
                         stats.triangles,
+                        scene_gpu_ms / 30.0,
+                        1000.0 / (scene_gpu_ms / 30.0).max(0.001),
                         stats.vram_used_bytes / (1024 * 1024)
                     );
                 }
@@ -237,8 +266,8 @@ pub fn run_headless_capture(
         let mut vfs = host.vfs().borrow_mut();
         let t0 = Instant::now();
         renderer.render_scene_to_rgba8(&sc, &mut vfs, CAPTURE_W, CAPTURE_H, &mut rgba_buf)?;
-        render_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
-        render_samples += 1;
+        readback_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        readback_samples += 1;
         write_rgba8_png(&emote_path, CAPTURE_W, CAPTURE_H, &rgba_buf)?;
         eprintln!("[capture] wrote in-game E-mote {}", emote_path.display());
     } else {
@@ -267,8 +296,8 @@ pub fn run_headless_capture(
                     .as_ref()
                     .map_or(1.0, |e| if e.scale > 0.0 { e.scale } else { 1.0 });
                 // Center Kurisu cleanly in 1920x1080 frame with natural bust/portrait framing.
-                player.set_position(960.0, 620.0);
-                player.set_scale(base_scale * 0.85);
+                player.set_position(960.0, 560.0);
+                player.set_scale(base_scale * 0.80);
                 player.set_wind(-1.2, 1.2, 2.0, 0.4, 1.2);
                 player.set_variables(
                     &[("head_LR", 18.0), ("head_UD", -6.0), ("body_LR", 10.0)],
@@ -317,6 +346,30 @@ pub fn run_headless_capture(
             bg_candidate
         );
 
+        renderer.render_draw_list_offscreen_gpu(
+            kurisu_path,
+            &dl,
+            bg_candidate.as_deref(),
+            &mut vfs,
+            CAPTURE_W,
+            CAPTURE_H,
+        )?;
+        let mut emote_gpu_ms = 0.0f64;
+        for _ in 0..30 {
+            let t0 = Instant::now();
+            renderer.render_draw_list_offscreen_gpu(
+                kurisu_path,
+                &dl,
+                bg_candidate.as_deref(),
+                &mut vfs,
+                CAPTURE_W,
+                CAPTURE_H,
+            )?;
+            emote_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        gpu_total_ms += emote_gpu_ms;
+        gpu_samples += 30;
+
         let t0 = Instant::now();
         let stats = renderer.render_draw_list_to_rgba8(
             kurisu_path,
@@ -327,31 +380,44 @@ pub fn run_headless_capture(
             CAPTURE_H,
             &mut rgba_buf,
         )?;
-        render_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
-        render_samples += 1;
+        readback_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        readback_samples += 1;
         eprintln!(
-            "[capture] 03_emote_kurisu stats: draws={} verts={} tris={} vram={} MiB",
+            "[capture] 03_emote_kurisu stats: draws={} verts={} tris={} gpu={:.2} ms/f (~{:.0} FPS) vram={} MiB",
             stats.draw_calls,
             stats.vertices,
             stats.triangles,
+            emote_gpu_ms / 30.0,
+            1000.0 / (emote_gpu_ms / 30.0).max(0.001),
             stats.vram_used_bytes / (1024 * 1024)
         );
         write_rgba8_png(&emote_path, CAPTURE_W, CAPTURE_H, &rgba_buf)?;
         eprintln!("[capture] wrote {}", emote_path.display());
     }
 
-    let avg_ms = if render_samples > 0 {
-        render_total_ms / f64::from(render_samples)
+    let avg_gpu_ms = if gpu_samples > 0 {
+        gpu_total_ms / f64::from(gpu_samples)
     } else {
         0.0
     };
-    let approx_fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
+    let approx_gpu_fps = if avg_gpu_ms > 0.0 {
+        1000.0 / avg_gpu_ms
+    } else {
+        0.0
+    };
+    let avg_rb_ms = if readback_samples > 0 {
+        readback_total_ms / f64::from(readback_samples)
+    } else {
+        0.0
+    };
     eprintln!(
-        "[capture] DONE: bc7_hw={} samples={} avg_render={:.2} ms/frame (~{:.1} FPS) vram={} MiB",
+        "[capture] DONE: bc7_hw={} gpu_only={:.2} ms/frame (~{:.1} FPS over {} frames) readback={:.2} ms/frame (over {} frames) vram={} MiB",
         renderer.supports_bc7(),
-        render_samples,
-        avg_ms,
-        approx_fps,
+        avg_gpu_ms,
+        approx_gpu_fps,
+        gpu_samples,
+        avg_rb_ms,
+        readback_samples,
         renderer.vram_used_bytes() / (1024 * 1024)
     );
 

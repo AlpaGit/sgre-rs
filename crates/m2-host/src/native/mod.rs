@@ -244,6 +244,7 @@ pub fn register_all_natives(
     scene: Rc<RefCell<SceneGraph>>,
     vfs: Rc<RefCell<Vfs>>,
     psb_classes: PsbClasses,
+    raw_tex_hooks: Rc<RefCell<Vec<(u64, Value)>>>,
 ) {
     register_platform_globals(vm, Rc::clone(&scene), Rc::clone(&vfs));
     register_system_class(vm, Rc::clone(&scene), Rc::clone(&vfs));
@@ -252,7 +253,13 @@ pub fn register_all_natives(
     register_sysinfo_class(vm);
     register_utility_classes(vm);
 
-    graphics::register_graphics_classes(vm, Rc::clone(&scene), Rc::clone(&vfs), psb_classes);
+    graphics::register_graphics_classes(
+        vm,
+        Rc::clone(&scene),
+        Rc::clone(&vfs),
+        psb_classes,
+        raw_tex_hooks,
+    );
     text::register_text_classes(vm, Rc::clone(&scene), Rc::clone(&vfs));
     motion::register_motion_classes(vm, Rc::clone(&scene), Rc::clone(&vfs));
     input::register_input_classes(vm, Rc::clone(&scene));

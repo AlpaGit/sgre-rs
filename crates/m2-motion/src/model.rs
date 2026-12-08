@@ -365,22 +365,24 @@ impl TransformOp {
 pub enum KeyframeKind {
     /// `0`: Empty / invisible span (layer does not render until the next non-empty keyframe).
     Empty,
-    /// `2`: Interpolated keyframe (linear or eased via `ccc`/`acc`/`zcc`/`scc`/`occ` cubic spline).
+    /// `3`: Interpolated keyframe (linear or eased via `ccc`/`acc`/`zcc`/`scc`/`occ` cubic spline;
+    /// verified in `sgre_steam.exe` `sub_1405156c0`: `type == 3` sets `is_interpolated = 1`).
     Interpolated,
-    /// `3`: Step/hold keyframe (holds value until next keyframe with no interpolation).
+    /// `2`: Step/hold keyframe (holds value until next keyframe with no interpolation;
+    /// verified in `sgre_steam.exe` `sub_1405156c0`: `type == 2` sets `is_interpolated = 0`).
     Step,
     /// Unknown raw keyframe type preserved verbatim.
     Unknown(i32),
 }
 
 impl KeyframeKind {
-    /// Converts a raw `frame.type` integer into [`KeyframeKind`].
+    /// Converts a raw `frame.type` integer into [`KeyframeKind`] (`sgre_steam.exe` `sub_1405156c0`).
     #[inline]
     pub const fn from_raw(raw: i32) -> Self {
         match raw {
             0 => Self::Empty,
-            2 => Self::Interpolated,
-            3 => Self::Step,
+            2 => Self::Step,
+            3 => Self::Interpolated,
             other => Self::Unknown(other),
         }
     }
@@ -390,8 +392,8 @@ impl KeyframeKind {
     pub const fn raw(self) -> i32 {
         match self {
             Self::Empty => 0,
-            Self::Interpolated => 2,
-            Self::Step => 3,
+            Self::Step => 2,
+            Self::Interpolated => 3,
             Self::Unknown(v) => v,
         }
     }

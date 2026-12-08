@@ -106,10 +106,11 @@ impl SpritePipelineKind {
 pub enum StencilMode {
     /// Ignore stencil buffer (`Always`, `Keep`).
     Always,
-    /// Write stencil reference on opaque fragments (`Always`, `Replace`, color writes disabled).
+    /// Write stencil reference on opaque fragments (`Always`, `Replace`).
     WriteReplace,
-    /// Draw only where stencil buffer equals reference (`Equal`, `Keep`).
-    TestEqual,
+    /// Draw only where `reference <= stencil_buffer` (`LessEqual`, `Keep`), supporting nested
+    /// stencil masks (e.g. E-mote full-body mask around nested eye/sleeve masks) without clears.
+    TestMask,
 }
 
 /// All compiled `wgpu::RenderPipeline`s and shared bind group layouts for a target color format.
@@ -128,13 +129,19 @@ pub struct PipelineSet {
     pub multiply: wgpu::RenderPipeline,
     pub screen: wgpu::RenderPipeline,
     pub subtract: wgpu::RenderPipeline,
-    // Stencil-tested pipelines (`TestEqual`)
+    // Color + stencil-write pipelines (`WriteReplace` + alpha-test discard)
+    pub normal_stencil_write: wgpu::RenderPipeline,
+    pub add_stencil_write: wgpu::RenderPipeline,
+    pub multiply_stencil_write: wgpu::RenderPipeline,
+    pub screen_stencil_write: wgpu::RenderPipeline,
+    pub subtract_stencil_write: wgpu::RenderPipeline,
+    // Stencil-tested pipelines (`TestMask`: `ref <= stencil_buffer`)
     pub normal_masked: wgpu::RenderPipeline,
     pub add_masked: wgpu::RenderPipeline,
     pub multiply_masked: wgpu::RenderPipeline,
     pub screen_masked: wgpu::RenderPipeline,
     pub subtract_masked: wgpu::RenderPipeline,
-    // Stencil write pipeline
+    // Stencil-only write pipeline (no color writes)
     pub mask_write: wgpu::RenderPipeline,
     // Hardware YUV420p video pipelines (unmasked + masked)
     pub video_yuv: wgpu::RenderPipeline,
@@ -386,40 +393,76 @@ impl PipelineSet {
             StencilMode::Always,
         );
 
+        let normal_stencil_write = make_sprite(
+            "m2_normal_stencil_write",
+            Some(blend_normal),
+            wgpu::ColorWrites::ALL,
+            "fs_sprite_stencil_write",
+            StencilMode::WriteReplace,
+        );
+        let add_stencil_write = make_sprite(
+            "m2_add_stencil_write",
+            Some(blend_add),
+            wgpu::ColorWrites::ALL,
+            "fs_sprite_stencil_write",
+            StencilMode::WriteReplace,
+        );
+        let multiply_stencil_write = make_sprite(
+            "m2_multiply_stencil_write",
+            Some(blend_multiply),
+            wgpu::ColorWrites::ALL,
+            "fs_sprite_stencil_write",
+            StencilMode::WriteReplace,
+        );
+        let screen_stencil_write = make_sprite(
+            "m2_screen_stencil_write",
+            Some(blend_screen),
+            wgpu::ColorWrites::ALL,
+            "fs_sprite_stencil_write",
+            StencilMode::WriteReplace,
+        );
+        let subtract_stencil_write = make_sprite(
+            "m2_subtract_stencil_write",
+            Some(blend_subtract),
+            wgpu::ColorWrites::ALL,
+            "fs_sprite_stencil_write",
+            StencilMode::WriteReplace,
+        );
+
         let normal_masked = make_sprite(
             "m2_normal_masked",
             Some(blend_normal),
             wgpu::ColorWrites::ALL,
             "fs_sprite",
-            StencilMode::TestEqual,
+            StencilMode::TestMask,
         );
         let add_masked = make_sprite(
             "m2_add_masked",
             Some(blend_add),
             wgpu::ColorWrites::ALL,
             "fs_sprite",
-            StencilMode::TestEqual,
+            StencilMode::TestMask,
         );
         let multiply_masked = make_sprite(
             "m2_multiply_masked",
             Some(blend_multiply),
             wgpu::ColorWrites::ALL,
             "fs_sprite",
-            StencilMode::TestEqual,
+            StencilMode::TestMask,
         );
         let screen_masked = make_sprite(
             "m2_screen_masked",
             Some(blend_screen),
             wgpu::ColorWrites::ALL,
             "fs_sprite",
-            StencilMode::TestEqual,
+            StencilMode::TestMask,
         );
         let subtract_masked = make_sprite(
             "m2_subtract_masked",
             Some(blend_subtract),
             wgpu::ColorWrites::ALL,
             "fs_sprite",
-            StencilMode::TestEqual,
+            StencilMode::TestMask,
         );
 
         let mask_write = make_sprite(
@@ -450,7 +493,7 @@ impl PipelineSet {
             target_format,
             Some(blend_normal),
             wgpu::ColorWrites::ALL,
-            StencilMode::TestEqual,
+            StencilMode::TestMask,
         );
 
         Self {
@@ -467,6 +510,11 @@ impl PipelineSet {
             multiply,
             screen,
             subtract,
+            normal_stencil_write,
+            add_stencil_write,
+            multiply_stencil_write,
+            screen_stencil_write,
+            subtract_stencil_write,
             normal_masked,
             add_masked,
             multiply_masked,
@@ -478,23 +526,32 @@ impl PipelineSet {
         }
     }
 
-    /// Selects the precompiled pipeline for `(kind, masked)`.
+    /// Selects the precompiled pipeline for `(kind, stencil)`.
     #[inline]
-    pub fn select(&self, kind: SpritePipelineKind, masked: bool) -> &wgpu::RenderPipeline {
-        match (kind, masked) {
+    pub fn select(&self, kind: SpritePipelineKind, stencil: StencilMode) -> &wgpu::RenderPipeline {
+        match (kind, stencil) {
             (SpritePipelineKind::MaskWrite, _) => &self.mask_write,
-            (SpritePipelineKind::Normal, false) => &self.normal,
-            (SpritePipelineKind::Add, false) => &self.add,
-            (SpritePipelineKind::Multiply, false) => &self.multiply,
-            (SpritePipelineKind::Screen, false) => &self.screen,
-            (SpritePipelineKind::Subtract, false) => &self.subtract,
-            (SpritePipelineKind::Normal, true) => &self.normal_masked,
-            (SpritePipelineKind::Add, true) => &self.add_masked,
-            (SpritePipelineKind::Multiply, true) => &self.multiply_masked,
-            (SpritePipelineKind::Screen, true) => &self.screen_masked,
-            (SpritePipelineKind::Subtract, true) => &self.subtract_masked,
-            (SpritePipelineKind::VideoYuv, false) => &self.video_yuv,
-            (SpritePipelineKind::VideoYuv, true) => &self.video_yuv_masked,
+            (SpritePipelineKind::Normal, StencilMode::Always) => &self.normal,
+            (SpritePipelineKind::Add, StencilMode::Always) => &self.add,
+            (SpritePipelineKind::Multiply, StencilMode::Always) => &self.multiply,
+            (SpritePipelineKind::Screen, StencilMode::Always) => &self.screen,
+            (SpritePipelineKind::Subtract, StencilMode::Always) => &self.subtract,
+            (SpritePipelineKind::Normal, StencilMode::WriteReplace) => &self.normal_stencil_write,
+            (SpritePipelineKind::Add, StencilMode::WriteReplace) => &self.add_stencil_write,
+            (SpritePipelineKind::Multiply, StencilMode::WriteReplace) => {
+                &self.multiply_stencil_write
+            }
+            (SpritePipelineKind::Screen, StencilMode::WriteReplace) => &self.screen_stencil_write,
+            (SpritePipelineKind::Subtract, StencilMode::WriteReplace) => {
+                &self.subtract_stencil_write
+            }
+            (SpritePipelineKind::Normal, StencilMode::TestMask) => &self.normal_masked,
+            (SpritePipelineKind::Add, StencilMode::TestMask) => &self.add_masked,
+            (SpritePipelineKind::Multiply, StencilMode::TestMask) => &self.multiply_masked,
+            (SpritePipelineKind::Screen, StencilMode::TestMask) => &self.screen_masked,
+            (SpritePipelineKind::Subtract, StencilMode::TestMask) => &self.subtract_masked,
+            (SpritePipelineKind::VideoYuv, StencilMode::TestMask) => &self.video_yuv_masked,
+            (SpritePipelineKind::VideoYuv, _) => &self.video_yuv,
         }
     }
 
@@ -527,8 +584,10 @@ fn create_pipeline(
             depth_fail_op: wgpu::StencilOperation::Keep,
             pass_op: wgpu::StencilOperation::Replace,
         },
-        StencilMode::TestEqual => wgpu::StencilFaceState {
-            compare: wgpu::CompareFunction::Equal,
+        StencilMode::TestMask => wgpu::StencilFaceState {
+            // In WebGPU/D3D12/Vulkan, `LessEqual` passes when `reference <= stencil_buffer`,
+            // allowing nested inner masks (higher ref) to remain inside an outer mask (lower ref).
+            compare: wgpu::CompareFunction::LessEqual,
             fail_op: wgpu::StencilOperation::Keep,
             depth_fail_op: wgpu::StencilOperation::Keep,
             pass_op: wgpu::StencilOperation::Keep,
