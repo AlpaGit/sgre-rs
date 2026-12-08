@@ -1,10 +1,21 @@
-//! Headless M2LIB scene graph, audio/video/text trackers, and input state.
+//! Headless M2LIB scene graph, audio/video/text trackers, tween engine, font metrics,
+//! motion evaluation bridge, and input state.
 //!
 //! All native M2LIB visual, motion, E-mote, text, sound, and movie classes mutate this shared
-//! [`SceneGraph`], exposing a clean, GPU-independent [`SceneSnapshot`] for tests and future
-//! `wgpu` rendering frontends.
+//! [`SceneGraph`], exposing a complete, GPU-independent [`SceneSnapshot`] and direct `m2-motion`
+//! [`m2_motion::DrawList`] evaluation for `wgpu` rendering frontends (`m2-render`, `sgre-app`)
+//! and real audio mixers (`m2-audio`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use m2_motion::{DrawList, MotionData};
+
+use crate::font_metrics::{FontRegistry, TextAlign, TextRun};
+use crate::motion_runtime::{
+    MotionDataCache, MotionLayerOverride, evaluate_emote_draw_list, evaluate_motion_draw_list,
+};
+use crate::tween::{TweenManager, TweenTarget, TweenValue, apply_tween_value};
 
 /// Verified M2LIB `Input` / `KEY` bitmask constants (`sgre_steam.exe` `0x140240be0`).
 pub mod key {
@@ -40,6 +51,8 @@ pub mod key {
 }
 
 /// Per-frame user input injected into [`crate::Host::step`].
+///
+/// `Copy` because all fields are compact input scalars.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameInput {
     /// Held digital key bitmask using [`key`] constants.
@@ -129,10 +142,13 @@ impl InputRuntime {
 }
 
 /// Kind of visual node recorded in the headless [`SceneGraph`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Copy` because it is a compact fieldless enum.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum LayerKind {
     Screen,
     Layer,
+    AffineLayer,
     LayerView,
     LayerFolder,
     LayerProxy,
@@ -147,7 +163,10 @@ pub enum LayerKind {
     DrawObject,
 }
 
-/// A visual layer/drawable node tracked in the headless [`SceneGraph`].
+/// A visual layer/drawable node tracked in the [`SceneGraph`] with full M2LIB transform,
+/// hierarchy, clip, and blend state for `m2-render`.
+///
+/// `Clone` because [`SceneSnapshot`] captures immutable per-frame snapshots of all layers.
 #[derive(Debug, Clone)]
 pub struct LayerNode {
     pub id: u64,
@@ -157,6 +176,10 @@ pub struct LayerNode {
     pub visible: bool,
     pub x: f32,
     pub y: f32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
     pub width: f32,
     pub height: f32,
     pub scale_x: f32,
@@ -164,6 +187,17 @@ pub struct LayerNode {
     pub angle_deg: f32,
     pub opacity: f32,
     pub color: u32,
+    pub blend_mode: i32,
+    pub smoothing: bool,
+    /// Optional local scissor clip rect `[left, top, width, height]` (`setClip`).
+    pub clip_rect: Option<[f32; 4]>,
+    /// Optional base scissor clip rect `[left, top, width, height]` (`setBaseClip`).
+    pub base_clip_rect: Option<[f32; 4]>,
+    /// Optional source sub-rectangle `[left, top, width, height]` (`assignImageRange`).
+    pub src_rect: Option<[f32; 4]>,
+    /// Solid fill color (`0xAA_RR_GG_BB`) for `FillRect` or tinted solid layers.
+    pub fill_color: Option<u32>,
+    /// VFS path to the backing image/texture resource (if any).
     pub resource_path: Option<String>,
 }
 
@@ -172,13 +206,15 @@ pub struct LayerNode {
 pub struct MotionResourceMeta {
     pub path: String,
     pub chara_names: Vec<String>,
-    /// Maps `chara_name` -> `(motion_name -> (last_time, loop_time, layer_names))`.
+    /// Maps `chara_name` to `(motion_name -> clip metadata)`.
     pub chara_motions: BTreeMap<String, BTreeMap<String, MotionClipMeta>>,
     pub screen_width: u32,
     pub screen_height: u32,
 }
 
 /// Per-layer metadata extracted from a motion PSB (`label`, `type`, `shape`, initial rect).
+///
+/// `Copy` because all fields are compact primitives.
 #[derive(Debug, Clone, Copy)]
 pub struct MotionLayerMeta {
     /// M2LIB `MOTION.LAYER_TYPE_*` (`0` = OBJ, `1` = SHAPE, `2` = LAYOUT, `3` = MOTION, ...).
@@ -213,11 +249,19 @@ pub struct MotionClipMeta {
     pub layers: BTreeMap<String, MotionLayerMeta>,
 }
 
-/// Live state of an M2LIB `Motion` instance.
+/// Live state of an M2LIB `Motion` instance, linked to its owning layer, resolved VFS
+/// `resource_path`, cached `Arc<m2_motion::MotionData>`, and per-layer overrides.
+///
+/// `Clone` because [`SceneSnapshot`] snapshots active motions (`data` is `Arc`-cloned with zero
+/// payload copy).
 #[derive(Debug, Clone)]
 pub struct MotionNode {
     pub id: u64,
+    pub owner_id: Option<u64>,
     pub layer_id: Option<u64>,
+    pub resource_path: String,
+    /// Shared parsed [`MotionData`] from [`MotionDataCache`] (zero copy across clones).
+    pub data: Option<Arc<MotionData>>,
     pub chara: String,
     pub motion: String,
     pub visible: bool,
@@ -233,45 +277,187 @@ pub struct MotionNode {
     pub z: f32,
     pub zoom_x: f32,
     pub zoom_y: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub slant_x: f32,
+    pub slant_y: f32,
     pub angle_deg: f32,
     pub opacity: f32,
+    pub color_filter: u32,
+    pub color_weight: f32,
+    pub emissive_color: u32,
     pub variables: BTreeMap<String, f32>,
     pub layer_names: Vec<String>,
+    /// Per-layer overrides applied by Squirrel `MotionLayerSetter` handles.
+    pub layer_overrides: BTreeMap<String, MotionLayerOverride>,
+    /// Monotonic revision bumped whenever transform/time/variables/overrides mutate.
+    pub eval_rev: u64,
 }
 
-/// Live state of an E-mote (`Emote`) rig instance.
+impl MotionNode {
+    /// Evaluates this motion node into `draw_list` at local origin `(0, 0)`.
+    ///
+    /// Use [`Self::evaluate_draw_list_with_offset`] or [`SceneGraph::evaluate_motion_draw_list`]
+    /// to include the parent layer's world offset.
+    pub fn evaluate_draw_list(&self, draw_list: &mut DrawList) -> bool {
+        evaluate_motion_draw_list(self, [0.0, 0.0], draw_list)
+    }
+
+    /// Evaluates this motion node into `draw_list` with an explicit parent world offset.
+    pub fn evaluate_draw_list_with_offset(
+        &self,
+        parent_offset: [f32; 2],
+        draw_list: &mut DrawList,
+    ) -> bool {
+        evaluate_motion_draw_list(self, parent_offset, draw_list)
+    }
+}
+
+/// Live state of an E-mote (`Emote`) rig instance, linked to its owning layer and parsed
+/// `Arc<m2_motion::MotionData>`.
+///
+/// `Clone` because [`SceneSnapshot`] snapshots active E-mote characters (`data` is `Arc`-cloned).
 #[derive(Debug, Clone)]
 pub struct EmoteNode {
     pub id: u64,
+    pub owner_id: Option<u64>,
+    pub layer_id: Option<u64>,
+    pub priority: i32,
     pub resource_path: String,
+    /// Shared parsed E-mote [`MotionData`] from [`MotionDataCache`].
+    pub data: Option<Arc<MotionData>>,
     pub visible: bool,
     pub playing: bool,
     pub paused: bool,
+    pub tick_count: f32,
     pub x: f32,
     pub y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
     pub scale: f32,
     pub rot: f32,
     pub speed: f32,
+    pub opacity: f32,
     pub color: u32,
+    pub mirror: bool,
+    /// Live lip-sync RMS level in `0.0..=1.0` injected via [`crate::Host::set_lip_sync_level`].
+    pub lip_sync_level: f32,
     pub active_timelines: Vec<String>,
     pub main_timelines: Vec<String>,
     pub diff_timelines: Vec<String>,
     pub variables: BTreeMap<String, f32>,
 }
 
-/// Live state of a `Console`, `TextRender`, or `Indicator` text node.
+impl EmoteNode {
+    /// Evaluates this E-mote rig into `draw_list` at local origin `(0, 0)`.
+    pub fn evaluate_draw_list(&self, draw_list: &mut DrawList) -> bool {
+        evaluate_emote_draw_list(self, [0.0, 0.0], draw_list)
+    }
+
+    /// Evaluates this E-mote rig into `draw_list` with an explicit parent world offset.
+    pub fn evaluate_draw_list_with_offset(
+        &self,
+        parent_offset: [f32; 2],
+        draw_list: &mut DrawList,
+    ) -> bool {
+        evaluate_emote_draw_list(self, parent_offset, draw_list)
+    }
+}
+
+/// Live state of a `Console`, `TextRender`, or `Indicator` text node with complete styling,
+/// font metrics, laid-out runs/rubies, and typewriter reveal counts for `m2-render`.
+///
+/// `Clone` because [`SceneSnapshot`] captures immutable per-frame snapshots of all text boxes.
 #[derive(Debug, Clone)]
 pub struct TextNode {
     pub id: u64,
     pub kind: &'static str,
+    pub owner_id: Option<u64>,
+    pub layer_id: Option<u64>,
+    pub priority: i32,
     pub visible: bool,
     pub x: f32,
     pub y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
     pub width: f32,
     pub height: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub rot: f32,
     pub opacity: f32,
+    pub font_name: String,
+    pub font_size: f32,
+    pub color: u32,
+    pub edge_color: u32,
+    pub edge_width: f32,
+    pub shadow_color: u32,
+    pub shadow_offset: [f32; 2],
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    pub align: TextAlign,
+    pub vertical: bool,
+    pub clip_rect: Option<[f32; 4]>,
     pub text: String,
+    pub runs: Vec<TextRun>,
+    pub total_chars: usize,
+    pub visible_chars: usize,
+    pub char_speed: f32,
+    pub time_scale: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
+    pub rendered_width: f32,
+    pub rendered_height: f32,
+    pub rendered_lines: u32,
     pub running: bool,
+}
+
+impl TextNode {
+    /// Creates a new [`TextNode`] with sensible M2LIB defaults.
+    pub fn new(id: u64, kind: &'static str, owner_id: Option<u64>) -> Self {
+        Self {
+            id,
+            kind,
+            owner_id,
+            layer_id: owner_id,
+            priority: 0,
+            visible: true,
+            x: 0.0,
+            y: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            width: 1280.0,
+            height: 240.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rot: 0.0,
+            opacity: 1.0,
+            font_name: String::from("font/textfont24.psb"),
+            font_size: 28.0,
+            color: 0xFFFF_FFFF,
+            edge_color: 0xFF00_0000,
+            edge_width: 0.0,
+            shadow_color: 0x8000_0000,
+            shadow_offset: [2.0, 2.0],
+            line_height: 36.0,
+            letter_spacing: 0.0,
+            align: TextAlign::Left,
+            vertical: false,
+            clip_rect: None,
+            text: String::new(),
+            runs: Vec::new(),
+            total_chars: 0,
+            visible_chars: 0,
+            char_speed: 1.0,
+            time_scale: 1.0,
+            cursor_x: 0.0,
+            cursor_y: 0.0,
+            rendered_width: 0.0,
+            rendered_height: 0.0,
+            rendered_lines: 1,
+            running: false,
+        }
+    }
 }
 
 /// Active voice/BGM/SE playback state recorded by `Sound`.
@@ -287,16 +473,24 @@ pub struct SoundVoice {
     pub playing: bool,
     pub paused: bool,
     pub looping: bool,
+    /// Real-time audio RMS level in `0.0..=1.0` fed back by `m2-audio` via
+    /// [`crate::Host::set_voice_level`].
+    pub level: f32,
 }
 
-/// Logged sound command for inspection by tests and future audio backends.
+/// Audio command emitted by M2LIB `Sound` calls for consumption by `m2-audio` via
+/// [`crate::Host::drain_sound_commands`].
 #[derive(Debug, Clone)]
 pub struct SoundCommand {
     pub kind: &'static str,
     pub handle: i32,
+    pub group: i32,
     pub archive: String,
     pub label: String,
     pub volume: f32,
+    pub pitch: f32,
+    pub pan: f32,
+    pub fade_ms: f32,
     pub looping: bool,
 }
 
@@ -306,6 +500,7 @@ pub struct SoundState {
     pub next_handle: i32,
     pub master_volume: f32,
     pub muted: bool,
+    pub last_voice_level: f32,
     pub loaded_archives: BTreeMap<String, bool>,
     pub group_volumes: BTreeMap<i32, f32>,
     pub archive_volumes: BTreeMap<String, f32>,
@@ -319,6 +514,7 @@ impl Default for SoundState {
             next_handle: 1,
             master_volume: 1.0,
             muted: false,
+            last_voice_level: 0.0,
             loaded_archives: BTreeMap::new(),
             group_volumes: BTreeMap::new(),
             archive_volumes: BTreeMap::new(),
@@ -332,6 +528,10 @@ impl Default for SoundState {
 #[derive(Debug, Clone)]
 pub struct MovieNode {
     pub id: u64,
+    pub owner_id: Option<u64>,
+    pub layer_id: Option<u64>,
+    pub priority: i32,
+    pub resource_path: String,
     pub path: String,
     pub playing: bool,
     pub paused: bool,
@@ -339,6 +539,11 @@ pub struct MovieNode {
     pub elapsed_ms: f64,
     pub duration_ms: f64,
     pub volume: f32,
+    pub x: f32,
+    pub y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub rot: f32,
     pub width: u32,
     pub height: u32,
     pub use_alpha: bool,
@@ -424,16 +629,30 @@ pub struct SceneGraph {
     pub layer_motion_resources: HashMap<u64, BTreeMap<String, MotionResourceMeta>>,
     /// Global fallback motion resource registry by chara name.
     pub global_motion_resources: BTreeMap<String, MotionResourceMeta>,
+    /// Parsed [`MotionData`] registered per layer (`layer_id` -> `chara_name` -> `(path, Arc<MotionData>)`).
+    pub layer_motion_data: HashMap<u64, BTreeMap<String, (String, Arc<MotionData>)>>,
+    /// Global fallback parsed [`MotionData`] by chara name.
+    pub global_motion_data: BTreeMap<String, (String, Arc<MotionData>)>,
+    /// Bounded cache of parsed [`MotionData`] documents keyed by normalized VFS path.
+    pub motion_cache: MotionDataCache,
+    /// Bounded cache of loaded bitmap/vector fonts (`m2-media::font`) for layout & metrics.
+    pub font_registry: FontRegistry,
     pub motions: BTreeMap<u64, MotionNode>,
     pub emotes: BTreeMap<u64, EmoteNode>,
     pub text_nodes: BTreeMap<u64, TextNode>,
     pub sound: SoundState,
     pub movies: BTreeMap<u64, MovieNode>,
+    pub tweens: TweenManager,
     pub dialogue_log: Vec<String>,
     pub print_log: Vec<String>,
     pub events: Vec<HostEvent>,
-    /// Default synthetic movie duration in ms when running headless (allows scripts to progress).
+    /// Default synthetic movie duration in ms when running headless (`external_movie_clock == false`).
     pub headless_movie_duration_ms: f64,
+    /// When `true`, `advance_frame` does not auto-advance or auto-finish movies; the frontend
+    /// drives movie clocks via [`crate::Host::sync_movie_state`].
+    pub external_movie_clock: bool,
+    /// Current lip-sync RMS level in `0.0..=1.0` applied to active E-mote characters.
+    pub lip_sync_level: f32,
 }
 
 impl SceneGraph {
@@ -458,15 +677,22 @@ impl SceneGraph {
             layers: BTreeMap::new(),
             layer_motion_resources: HashMap::new(),
             global_motion_resources: BTreeMap::new(),
+            layer_motion_data: HashMap::new(),
+            global_motion_data: BTreeMap::new(),
+            motion_cache: MotionDataCache::new(),
+            font_registry: FontRegistry::new(),
             motions: BTreeMap::new(),
             emotes: BTreeMap::new(),
             text_nodes: BTreeMap::new(),
             sound: SoundState::default(),
             movies: BTreeMap::new(),
+            tweens: TweenManager::new(),
             dialogue_log: Vec::new(),
             print_log: Vec::new(),
             events: Vec::new(),
             headless_movie_duration_ms: 100.0,
+            external_movie_clock: false,
+            lip_sync_level: 0.0,
         }
     }
 
@@ -490,6 +716,10 @@ impl SceneGraph {
                 visible: true,
                 x: 0.0,
                 y: 0.0,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
                 width: self.width as f32,
                 height: self.height as f32,
                 scale_x: 1.0,
@@ -497,10 +727,119 @@ impl SceneGraph {
                 angle_deg: 0.0,
                 opacity: 1.0,
                 color: 0xFFFF_FFFF,
+                blend_mode: 0,
+                smoothing: true,
+                clip_rect: None,
+                base_clip_rect: None,
+                src_rect: None,
+                fill_color: if kind == LayerKind::FillRect {
+                    Some(0xFFFF_FFFF)
+                } else {
+                    None
+                },
                 resource_path: None,
             },
         );
         id
+    }
+
+    /// Walks up the `owner_id` chain from `layer_id` to accumulate its world `(x, y)` translation.
+    pub fn layer_world_offset(&self, layer_id: Option<u64>) -> [f32; 2] {
+        let mut ox = 0.0f32;
+        let mut oy = 0.0f32;
+        let mut cur = layer_id;
+        let mut guard = 0u8;
+        while let Some(id) = cur {
+            if guard >= 32 {
+                break;
+            }
+            guard += 1;
+            let Some(node) = self.layers.get(&id) else {
+                break;
+            };
+            ox += node.x;
+            oy += node.y;
+            cur = node.owner_id;
+        }
+        [ox, oy]
+    }
+
+    /// Looks up the resolved `(resource_path, Arc<MotionData>)` for `chara` on `layer_id` (falling
+    /// back to global motion resources).
+    pub fn resolve_motion_data(
+        &self,
+        layer_id: Option<u64>,
+        chara: &str,
+    ) -> Option<(String, Arc<MotionData>)> {
+        if let Some(lid) = layer_id {
+            if let Some(map) = self.layer_motion_data.get(&lid) {
+                if let Some((p, d)) = map.get(chara) {
+                    return Some((p.clone(), Arc::clone(d)));
+                }
+            }
+        }
+        if let Some((p, d)) = self.global_motion_data.get(chara) {
+            return Some((p.clone(), Arc::clone(d)));
+        }
+        None
+    }
+
+    /// Evaluates `MotionNode` `id` into `draw_list`, including its owning layer's world offset.
+    pub fn evaluate_motion_draw_list(&self, id: u64, draw_list: &mut DrawList) -> bool {
+        let Some(node) = self.motions.get(&id) else {
+            draw_list.clear();
+            return false;
+        };
+        let parent_offset = self.layer_world_offset(node.layer_id.or(node.owner_id));
+        evaluate_motion_draw_list(node, parent_offset, draw_list)
+    }
+
+    /// Evaluates `EmoteNode` `id` into `draw_list`, including its owning layer's world offset.
+    pub fn evaluate_emote_draw_list(&self, id: u64, draw_list: &mut DrawList) -> bool {
+        let Some(node) = self.emotes.get(&id) else {
+            draw_list.clear();
+            return false;
+        };
+        let parent_offset = self.layer_world_offset(node.layer_id.or(node.owner_id));
+        evaluate_emote_draw_list(node, parent_offset, draw_list)
+    }
+
+    /// Starts (or immediately applies when `duration_ticks <= 0 && delay_ticks <= 0`) a tween.
+    pub fn start_tween(
+        &mut self,
+        target: TweenTarget,
+        start: TweenValue,
+        end: TweenValue,
+        duration_ticks: f32,
+        delay_ticks: f32,
+        accel: i32,
+    ) {
+        if duration_ticks <= 0.0 && delay_ticks <= 0.0 {
+            apply_tween_value(
+                &target,
+                end,
+                &mut self.layers,
+                &mut self.motions,
+                &mut self.text_nodes,
+                &mut self.movies,
+                &mut self.sound,
+            );
+            return;
+        }
+        self.tweens
+            .push_or_replace(target, start, end, duration_ticks, delay_ticks, accel);
+    }
+
+    /// Stops all active tweens targeting `object_id`.
+    #[inline]
+    pub fn stop_tweens(&mut self, object_id: u64) {
+        self.tweens.stop_object(object_id);
+    }
+
+    /// Returns `true` if any active tween currently targets `object_id`.
+    #[inline]
+    pub fn is_animating(&self, object_id: u64) -> bool {
+        self.tweens.is_object_animating(object_id)
     }
 
     /// Records a printed or rendered text fragment in the dialogue log if non-empty.
@@ -516,13 +855,84 @@ impl SceneGraph {
         }
     }
 
-    /// Advances all playing motions, movies, and text animations by one 60 Hz frame (`dt_ticks`, `dt_ms`).
+    /// Drains all queued audio commands since the previous call so `m2-audio` processes each once.
+    pub fn drain_sound_commands(&mut self) -> Vec<SoundCommand> {
+        std::mem::take(&mut self.sound.command_log)
+    }
+
+    /// Drains all discrete host events since the previous call.
+    pub fn drain_events(&mut self) -> Vec<HostEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Synchronizes a [`MovieNode`] with the real external WebM decoder clock.
+    pub fn sync_movie_state(
+        &mut self,
+        id: u64,
+        elapsed_ms: f64,
+        duration_ms: f64,
+        playing: bool,
+        finished: bool,
+    ) {
+        let mut emit_finished: Option<String> = None;
+        if let Some(movie) = self.movies.get_mut(&id) {
+            let was_playing = movie.playing;
+            movie.elapsed_ms = elapsed_ms.max(0.0);
+            if duration_ms > 0.0 {
+                movie.duration_ms = duration_ms;
+            }
+            if finished {
+                movie.playing = false;
+                if was_playing {
+                    emit_finished = Some(movie.path.clone());
+                }
+            } else {
+                movie.playing = playing;
+            }
+        }
+        if let Some(path) = emit_finished {
+            self.events.push(HostEvent::MovieFinished { id, path });
+        }
+    }
+
+    /// Updates the real-time RMS audio level for an active voice handle (`m2-audio` feedback).
+    pub fn set_voice_level(&mut self, handle: i32, rms: f32) {
+        let clamped = rms.clamp(0.0, 1.0);
+        if let Some(v) = self.sound.voices.get_mut(&handle) {
+            v.level = clamped;
+        }
+        self.sound.last_voice_level = clamped;
+    }
+
+    /// Updates the global lip-sync RMS level and propagates it to active E-mote characters.
+    pub fn set_lip_sync_level(&mut self, rms: f32) {
+        let clamped = rms.clamp(0.0, 1.0);
+        self.lip_sync_level = clamped;
+        for emote in self.emotes.values_mut() {
+            emote.lip_sync_level = clamped;
+        }
+    }
+
+    /// Advances all active tweens, playing motions, E-motes, movies (unless external clock is
+    /// enabled), and text animations by one 60 Hz frame (`dt_ticks`, `dt_ms`).
     pub fn advance_frame(&mut self, dt_ticks: f32, dt_ms: f64) {
         self.frame += 1;
 
+        // 1. Advance property tweens in-place (zero allocations).
+        self.tweens.advance(
+            dt_ticks,
+            &mut self.layers,
+            &mut self.motions,
+            &mut self.text_nodes,
+            &mut self.movies,
+            &mut self.sound,
+        );
+
+        // 2. Advance playing motions.
         for motion in self.motions.values_mut() {
             if motion.playing && !motion.paused {
                 motion.tick_count += dt_ticks * motion.speed;
+                motion.eval_rev = motion.eval_rev.wrapping_add(1);
                 if motion.loop_time >= 0.0 && motion.last_time > 0.0 {
                     if motion.tick_count >= motion.last_time {
                         let span = (motion.last_time - motion.loop_time).max(1.0);
@@ -539,27 +949,46 @@ impl SceneGraph {
             }
         }
 
-        let mut finished_movies = Vec::new();
-        for movie in self.movies.values_mut() {
-            if movie.playing && !movie.paused {
-                movie.elapsed_ms += dt_ms;
-                if movie.duration_ms > 0.0 && movie.elapsed_ms >= movie.duration_ms {
-                    if movie.looping {
-                        movie.elapsed_ms %= movie.duration_ms;
-                    } else {
-                        movie.elapsed_ms = movie.duration_ms;
-                        movie.playing = false;
-                        finished_movies.push((movie.id, movie.path.clone()));
+        // 3. Advance active E-mote rigs.
+        for emote in self.emotes.values_mut() {
+            if emote.playing && !emote.paused {
+                emote.tick_count += dt_ticks * emote.speed;
+            }
+        }
+
+        // 4. Advance synthetic headless movies when not driven by an external WebM clock.
+        if !self.external_movie_clock {
+            let mut finished_movies = Vec::new();
+            for movie in self.movies.values_mut() {
+                if movie.playing && !movie.paused {
+                    movie.elapsed_ms += dt_ms;
+                    if movie.duration_ms > 0.0 && movie.elapsed_ms >= movie.duration_ms {
+                        if movie.looping {
+                            movie.elapsed_ms %= movie.duration_ms;
+                        } else {
+                            movie.elapsed_ms = movie.duration_ms;
+                            movie.playing = false;
+                            finished_movies.push((movie.id, movie.path.clone()));
+                        }
                     }
                 }
             }
-        }
-        for (id, path) in finished_movies {
-            self.events.push(HostEvent::MovieFinished { id, path });
+            for (id, path) in finished_movies {
+                self.events.push(HostEvent::MovieFinished { id, path });
+            }
         }
 
+        // 5. Advance Console/Indicator progressive typewriter reveal.
         for tb in self.text_nodes.values_mut() {
-            tb.running = false;
+            if tb.running {
+                if tb.visible_chars < tb.total_chars {
+                    let step = (tb.char_speed * tb.time_scale * dt_ticks).max(1.0).round() as usize;
+                    tb.visible_chars = (tb.visible_chars + step).min(tb.total_chars);
+                }
+                if tb.visible_chars >= tb.total_chars {
+                    tb.running = false;
+                }
+            }
         }
     }
 

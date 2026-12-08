@@ -639,6 +639,311 @@ fn scene_graph_input_edges_audio_and_movie_lifecycle() {
     let _ = ThreadStatus::None;
 }
 
+#[test]
+fn tween_animations_interpolate_and_stop_cleanly() {
+    let mut host = new_test_host(true);
+
+    eval_squirrel_expr(
+        host.vm_mut(),
+        r#"
+        ::scr <- Screen(1920, 1080);
+        ::lay <- Layer(::scr);
+        ::lay.setOffset(0, 0);
+        ::lay.animateOffset(100, 200, 10, 0);
+
+        ::rect <- FillRect(::scr);
+        ::rect.setOpacity(0.0);
+        ::rect.animateOpacity(1.0, 10, 0);
+
+        ::mot <- Motion(::lay);
+        ::mot.setVariable("alpha", 0.0);
+        ::mot.animateVariable("alpha", 50.0, 10, 0);
+        "#,
+        None,
+    )
+    .expect("setup tweens");
+
+    // Immediately after scheduling: animating must be true.
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::lay.getAnimating()", None)
+            .expect("lay anim")
+            .as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::mot.getAnimating()", None)
+            .expect("mot anim")
+            .as_bool(),
+        Some(true)
+    );
+
+    // Step 5 frames (50% of 10 ticks).
+    for _ in 0..5 {
+        host.step(FrameInput::default()).expect("step");
+    }
+    let ox_mid = eval_squirrel_expr(host.vm_mut(), "::lay.getOffsetX()", None)
+        .expect("ox mid")
+        .to_numeric_f32()
+        .unwrap();
+    let oy_mid = eval_squirrel_expr(host.vm_mut(), "::lay.getOffsetY()", None)
+        .expect("oy mid")
+        .to_numeric_f32()
+        .unwrap();
+    let opa_mid = eval_squirrel_expr(host.vm_mut(), "::rect.getOpacity()", None)
+        .expect("opa mid")
+        .to_numeric_f32()
+        .unwrap();
+    let var_mid = eval_squirrel_expr(host.vm_mut(), "::mot.getVariable(\"alpha\")", None)
+        .expect("var mid")
+        .to_numeric_f32()
+        .unwrap();
+    assert!((ox_mid - 50.0).abs() < 1e-3, "ox_mid={ox_mid}");
+    assert!((oy_mid - 100.0).abs() < 1e-3, "oy_mid={oy_mid}");
+    assert!((opa_mid - 0.5).abs() < 1e-3, "opa_mid={opa_mid}");
+    assert!((var_mid - 25.0).abs() < 1e-3, "var_mid={var_mid}");
+
+    // Stop the layer tween early; opacity and motion variable continue to completion.
+    eval_squirrel_expr(host.vm_mut(), "::lay.stopAnime()", None).expect("stopAnime");
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::lay.getAnimating()", None)
+            .expect("lay stopped")
+            .as_bool(),
+        Some(false)
+    );
+
+    for _ in 0..5 {
+        host.step(FrameInput::default()).expect("step");
+    }
+    let ox_end = eval_squirrel_expr(host.vm_mut(), "::lay.getOffsetX()", None)
+        .expect("ox end")
+        .to_numeric_f32()
+        .unwrap();
+    let opa_end = eval_squirrel_expr(host.vm_mut(), "::rect.getOpacity()", None)
+        .expect("opa end")
+        .to_numeric_f32()
+        .unwrap();
+    let var_end = eval_squirrel_expr(host.vm_mut(), "::mot.getVariable(\"alpha\")", None)
+        .expect("var end")
+        .to_numeric_f32()
+        .unwrap();
+    assert!(
+        (ox_end - 50.0).abs() < 1e-3,
+        "stopped layer should stay at 50"
+    );
+    assert!((opa_end - 1.0).abs() < 1e-3, "opa_end={opa_end}");
+    assert!((var_end - 50.0).abs() < 1e-3, "var_end={var_end}");
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::mot.getAnimating()", None)
+            .expect("mot done")
+            .as_bool(),
+        Some(false)
+    );
+}
+
+#[test]
+fn frontend_external_movie_clock_audio_drain_and_lip_sync() {
+    use std::io::Read;
+
+    let mut provider = MemoryArchiveProvider::new();
+    provider.insert(
+        "movie/demo.webm",
+        Arc::<[u8]>::from(b"WEBM_TEST_STREAM".as_slice()),
+    );
+
+    let mut cfg = HostConfig::new("test_seed");
+    cfg.external_movie_clock = true;
+    cfg.headless_movie_duration_ms = 50.0;
+    let mut host = Host::new(cfg, Box::new(provider), Box::new(MemorySaveStore::new()));
+
+    // Loose file streaming via portable ReadSeek works on all targets.
+    let mut stream = host
+        .open_raw_stream("movie/demo.webm")
+        .expect("open stream")
+        .expect("present");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read stream");
+    assert_eq!(buf, b"WEBM_TEST_STREAM");
+
+    // Read through VFS convenience helper too.
+    assert_eq!(
+        host.read_vfs_file("movie/demo.webm")
+            .expect("read_vfs_file")
+            .as_ref(),
+        b"WEBM_TEST_STREAM"
+    );
+
+    eval_squirrel_expr(
+        host.vm_mut(),
+        r#"
+        ::vh <- Sound.playVoice("se", "click", 0);
+        Sound.setVoiceVolume(::vh, 0.75);
+        ::em <- Emote();
+        ::mov <- MovieDecoder();
+        ::mov.play("movie/demo.webm");
+        "#,
+        None,
+    )
+    .expect("setup media");
+
+    // Draining sound commands returns playVoice + setVoiceVolume, then clears queue.
+    let cmds = host.drain_sound_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| c.kind == "playVoice" && c.label == "click")
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c.kind == "setVoiceVolume" && (c.volume - 0.75).abs() < 1e-3)
+    );
+    assert!(host.drain_sound_commands().is_empty());
+
+    // Voice level & lip-sync feedback propagate to SoundVoice and EmoteNode.
+    let vh = host.vm_global("vh").and_then(|v| v.as_int()).expect("vh");
+    host.set_voice_level(vh, 0.65);
+    host.set_lip_sync_level(0.8);
+    {
+        let sc = host.scene().borrow();
+        assert!((sc.sound.voices[&vh].level - 0.65).abs() < 1e-3);
+        let emote = sc.emotes.values().next().expect("emote");
+        assert!((emote.lip_sync_level - 0.8).abs() < 1e-3);
+    }
+
+    // With external_movie_clock=true, stepping 20 frames must NOT auto-finish the movie.
+    for _ in 0..20 {
+        host.step(FrameInput::default()).expect("step");
+    }
+    let movie_id = host.snapshot().movies[0].id;
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::mov.getPlaying()", None)
+            .expect("playing")
+            .as_bool(),
+        Some(true)
+    );
+
+    // Syncing external WebM state updates elapsed/duration and finishes cleanly.
+    host.sync_movie_state(movie_id, 1500.0, 3000.0, true, false);
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::mov.getPosition()", None)
+            .expect("pos")
+            .to_numeric_f32(),
+        Some(1500.0)
+    );
+    host.sync_movie_state(movie_id, 3000.0, 3000.0, false, true);
+    assert_eq!(
+        eval_squirrel_expr(host.vm_mut(), "::mov.getPlaying()", None)
+            .expect("finished")
+            .as_bool(),
+        Some(false)
+    );
+    let events = host.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, m2_host::HostEvent::MovieFinished { id, .. } if *id == movie_id))
+    );
+}
+
+#[test]
+fn text_render_font_metrics_ruby_runs_and_typewriter() {
+    let mut host = new_test_host(true);
+
+    let res = eval_squirrel_expr(
+        host.vm_mut(),
+        r#"
+        ::scr <- Screen(1920, 1080);
+        ::tr <- TextRender(::scr);
+        ::tr.setRenderSize(600, 200);
+        ::tr.setStyle({ fontSize = 32, lineHeight = 40, edgeWidth = 2, delay = 2 });
+        ::tr.render("Hello [World|sekai]\nLine2");
+        local b = ::tr.getRenderBounds();
+        local cnt = ::tr.getRenderCount();
+        local lines = ::tr.getRenderLines();
+        local show0 = ::tr.calcShowCount(0);
+        local show4 = ::tr.calcShowCount(4);
+        local showAll = ::tr.calcShowCount(1000);
+        ::tr.setShowCount(show4);
+        {
+            bw = b.width,
+            bh = b.height,
+            cnt = cnt,
+            lines = lines,
+            show0 = show0,
+            show4 = show4,
+            showAll = showAll
+        }
+        "#,
+        None,
+    )
+    .expect("eval text render");
+
+    let tbl = res.as_table().expect("table").borrow();
+    assert!(tbl.raw_get_str("bw").unwrap().to_numeric_f32().unwrap() > 100.0);
+    assert!(tbl.raw_get_str("bh").unwrap().to_numeric_f32().unwrap() >= 80.0);
+    assert_eq!(t_int(&tbl, "lines"), Some(2));
+    assert_eq!(t_int(&tbl, "cnt"), Some(16)); // "Hello " (6) + "World" (5) + "Line2" (5)
+    assert_eq!(t_int(&tbl, "show0"), Some(1));
+    assert_eq!(t_int(&tbl, "show4"), Some(3));
+    assert_eq!(t_int(&tbl, "showAll"), Some(16));
+
+    let snap = host.snapshot();
+    let tn = snap
+        .text_nodes
+        .iter()
+        .find(|t| t.kind == "TextRender")
+        .expect("TextRender");
+    assert!(tn.owner_id.is_some());
+    assert!((tn.edge_width - 2.0).abs() < 1e-3);
+    assert_eq!(tn.visible_chars, 3);
+    assert!(
+        tn.runs
+            .iter()
+            .any(|r| r.text == "World" && r.ruby.as_deref() == Some("sekai"))
+    );
+}
+
+#[test]
+fn hit_check_manager_and_affine_layer_contains() {
+    let mut host = new_test_host(true);
+
+    let res = eval_squirrel_expr(
+        host.vm_mut(),
+        r#"
+        ::scr <- Screen(1920, 1080);
+        ::af <- AffineLayer(::scr);
+        ::af.setXpos(100);
+        ::af.setYpos(200);
+        ::af.setZoomx(50);
+        ::af.setZoomy(50);
+        local hit_in = ::af.contains(150, 250);
+        local hit_out = ::af.contains(50, 50);
+
+        ::hcm <- HitCheckManager();
+        ::hcm.registerObject(10, { left = 0, top = 0, right = 100, bottom = 100 });
+        ::hcm.registerObject(20, { left = 500, top = 500, right = 600, bottom = 600 });
+        ::hcm.updateObjectBounds(10, { left = 10, top = 10, right = 120, bottom = 120 });
+        local found = ::hcm.findObjectsInRange({ left = 50, top = 50, right = 60, bottom = 60 });
+        ::hcm.unregisterObject(10);
+        local found_after = ::hcm.findObjectsInRange({ left = 50, top = 50, right = 60, bottom = 60 });
+        {
+            hit_in = hit_in,
+            hit_out = hit_out,
+            found_len = found.len(),
+            found0 = found[0],
+            after_len = found_after.len()
+        }
+        "#,
+        None,
+    )
+    .expect("eval hit check");
+
+    let tbl = res.as_table().expect("table").borrow();
+    assert_eq!(t_bool(&tbl, "hit_in"), Some(true));
+    assert_eq!(t_bool(&tbl, "hit_out"), Some(false));
+    assert_eq!(t_int(&tbl, "found_len"), Some(1));
+    assert_eq!(t_int(&tbl, "found0"), Some(10));
+    assert_eq!(t_int(&tbl, "after_len"), Some(0));
+}
+
 // ============================================================================
 // Real STEINS;GATE RE:BOOT (`SGRE_DIR`) Integration Test
 // ============================================================================
@@ -892,5 +1197,234 @@ mod sgre_real {
             fatal_errors.is_empty(),
             "unexpected Squirrel thread errors during boot: {fatal_errors:?}"
         );
+    }
+
+    #[test]
+    fn sgre_title_hit_test_and_prologue_scene_fidelity() {
+        let Some(root) = sgre_root_dir() else {
+            eprintln!("SGRE_DIR not set; skipping real SGRE Milestone 3 fidelity test");
+            return;
+        };
+        let seed = resolve_sgre_seed(&root);
+        let data_dir = root.join("wind3d11data");
+
+        let mut cfg = HostConfig::new(seed);
+        cfg.steam_os = true;
+        cfg.language = String::from("en");
+        cfg.headless_movie_duration_ms = 2000.0;
+
+        let provider = Box::new(FsArchiveProvider::new(&data_dir));
+        let store = Box::new(MemorySaveStore::new());
+        let mut host = Host::new(cfg, provider, store);
+
+        // Verify frontend data root & streaming access to loose WebM files.
+        assert_eq!(host.archive_root().as_deref(), Some(data_dir.as_path()));
+        let webm_stream = host
+            .open_raw_stream("movie/sg_titlebg.webm")
+            .expect("open_raw_stream");
+        assert!(
+            webm_stream.is_some(),
+            "expected movie/sg_titlebg.webm loose stream under wind3d11data"
+        );
+
+        host.boot().expect("boot script/main.nut");
+
+        // Phase 1: Advance to title screen `topmenu` settled at `show_org`.
+        let mut reached_topmenu = false;
+        for f in 0..900 {
+            let keys = if f >= 200 && f % 60 == 0 {
+                m2_host::key::A
+            } else {
+                0
+            };
+            host.step(FrameInput {
+                keys,
+                ..FrameInput::default()
+            })
+            .expect("step to title");
+            if host
+                .snapshot()
+                .motions
+                .iter()
+                .any(|m| m.chara == "topmenu" && m.motion == "show_org" && !m.playing)
+            {
+                reached_topmenu = true;
+                break;
+            }
+        }
+        assert!(reached_topmenu, "failed to reach topmenu show_org");
+
+        // Inspect real `m2-motion` evaluation & hit-testing on `topmenu`!
+        let mut draw_list = m2_motion::DrawList::new();
+        let mut tested_button: Option<(String, [f32; 4])> = None;
+        {
+            let sc = host.scene().borrow();
+            let topmenu = sc
+                .motions
+                .values()
+                .find(|m| {
+                    m.chara == "topmenu" && m.motion == "show_org" && m.visible && m.data.is_some()
+                })
+                .expect("visible topmenu show_org motion with parsed m2_motion::MotionData");
+            assert!(
+                !topmenu.resource_path.is_empty(),
+                "topmenu must record its VFS resource_path"
+            );
+            assert!(
+                topmenu.layer_id.is_some(),
+                "topmenu must record its owning layer_id"
+            );
+            let eval_ok = sc.evaluate_motion_draw_list(topmenu.id, &mut draw_list);
+            assert!(eval_ok, "topmenu DrawList evaluation must succeed");
+            assert!(
+                !draw_list.commands().is_empty() && !draw_list.vertices().is_empty(),
+                "topmenu DrawList must emit real textured draw commands"
+            );
+
+            let poff = sc.layer_world_offset(topmenu.layer_id.or(topmenu.owner_id));
+            // Find any real clickable button/layer on `topmenu` and verify `contains`.
+            for lname in &topmenu.layer_names {
+                if let Some(rect) =
+                    m2_host::motion_runtime::evaluated_layer_rect(topmenu, poff, lname)
+                {
+                    if rect.right > rect.left + 4.0 && rect.bottom > rect.top + 4.0 {
+                        let cx = 0.5 * (rect.left + rect.right);
+                        let cy = 0.5 * (rect.top + rect.bottom);
+                        let hit_in = m2_host::motion_runtime::motion_layer_contains(
+                            topmenu, poff, lname, cx, cy, None,
+                        );
+                        let hit_out = m2_host::motion_runtime::motion_layer_contains(
+                            topmenu, poff, lname, -5000.0, -5000.0, None,
+                        );
+                        if hit_in && !hit_out {
+                            tested_button = Some((
+                                lname.clone(),
+                                [rect.left, rect.top, rect.right, rect.bottom],
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "Title topmenu: path='{}' commands={} verts={} tested_button={:?}",
+                topmenu.resource_path,
+                draw_list.commands().len(),
+                draw_list.vertices().len(),
+                tested_button
+            );
+        }
+        assert!(
+            tested_button.is_some(),
+            "expected at least one topmenu layer with real m2-motion bounds and hit-test"
+        );
+
+        // Phase 2: Move mouse onto the hit-tested button, then launch New Game and step into prologue.
+        let (_, brect) = tested_button.unwrap();
+        let bx = 0.5 * (brect[0] + brect[2]);
+        let by = 0.5 * (brect[1] + brect[3]);
+        for _ in 0..5 {
+            host.step(FrameInput {
+                mouse_x: bx,
+                mouse_y: by,
+                ..FrameInput::default()
+            })
+            .expect("hover title button");
+        }
+
+        let mut total_sound_cmds = host.drain_sound_commands().len();
+        let mut saw_emote = false;
+        let mut emote_summary = String::new();
+        for f in 0..2400 {
+            let keys = if f % 35 == 0 { m2_host::key::A } else { 0 };
+            host.step(FrameInput {
+                keys,
+                ..FrameInput::default()
+            })
+            .expect("step prologue");
+            total_sound_cmds += host.drain_sound_commands().len();
+
+            if !saw_emote {
+                let sc = host.scene().borrow();
+                if let Some(em) = sc.emotes.values().find(|e| !e.resource_path.is_empty()) {
+                    saw_emote = true;
+                    let mut em_dl = m2_motion::DrawList::new();
+                    let eval_ok = sc.evaluate_emote_draw_list(em.id, &mut em_dl);
+                    emote_summary = format!(
+                        "id={} path='{}' layer={:?} data={} eval_ok={} cmds={}",
+                        em.id,
+                        em.resource_path,
+                        em.layer_id,
+                        em.data.is_some(),
+                        eval_ok,
+                        em_dl.commands().len()
+                    );
+                }
+            }
+        }
+
+        let snap = host.snapshot();
+        let sc = host.scene().borrow();
+        let layers_with_res = snap
+            .layers
+            .iter()
+            .filter(|l| l.resource_path.is_some())
+            .count();
+        let motions_with_data = snap
+            .motions
+            .iter()
+            .filter(|m| m.data.is_some() && !m.resource_path.is_empty())
+            .count();
+        let text_with_metrics = snap
+            .text_nodes
+            .iter()
+            .filter(|t| !t.runs.is_empty() && t.rendered_width > 0.0)
+            .count();
+
+        eprintln!(
+            "=== SGRE M3 FIDELITY: frame={} layers={} (with_res={}) motions={} (with_data={}) fonts_cached={} text_with_metrics={} sound_cmds={} emotes={} ({}) ===",
+            snap.frame,
+            snap.layers.len(),
+            layers_with_res,
+            snap.motions.len(),
+            motions_with_data,
+            sc.font_registry.len(),
+            text_with_metrics,
+            total_sound_cmds,
+            snap.emotes.len(),
+            if saw_emote {
+                &emote_summary
+            } else {
+                "none yet"
+            }
+        );
+
+        assert!(
+            motions_with_data >= 10,
+            "expected >= 10 motions backed by parsed m2_motion::MotionData, got {motions_with_data}"
+        );
+        assert!(
+            !sc.font_registry.is_empty(),
+            "expected at least 1 real font loaded into FontRegistry from font/"
+        );
+        assert!(
+            text_with_metrics >= 1,
+            "expected at least 1 TextNode with laid-out runs and real font metrics"
+        );
+        assert!(
+            total_sound_cmds >= 2,
+            "expected drained SoundCommands during title & prologue, got {total_sound_cmds}"
+        );
+        if saw_emote {
+            let em = snap
+                .emotes
+                .iter()
+                .find(|e| !e.resource_path.is_empty())
+                .unwrap();
+            assert!(
+                em.data.is_some(),
+                "loaded EmoteNode should have parsed MotionData"
+            );
+        }
     }
 }

@@ -9,12 +9,20 @@
 //!   (such as `PSBObject` / `PSBValue` / `Resource`) never duplicate large PSB payloads.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::sync::Arc;
 
 use m2_archive::{ArchiveIndex, ArchiveReader};
 
 use crate::error::{HostError, Result};
+
+/// Portable seekable byte stream returned by [`ArchiveProvider::open_raw_stream`].
+///
+/// Allows desktop/Android frontends to stream multi-hundred-MB loose files (such as
+/// `movie/*.webm`) directly from disk without buffering them into RAM, while WASM and in-memory
+/// tests provide a [`Cursor<Arc<[u8]>>`].
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
 
 /// Default upper bound (64 MiB) for the in-memory VFS file cache.
 pub const DEFAULT_CACHE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -58,6 +66,26 @@ pub trait ArchiveProvider {
 
     /// Returns the byte length of a loose file if it exists.
     fn raw_file_size(&self, rel_path: &str) -> Option<u64>;
+
+    /// Opens a loose (unarchived) file as a seekable stream, returning `Ok(None)` if absent.
+    ///
+    /// Defaults to wrapping [`Self::read_raw_file`] in a [`Cursor`]; filesystem providers override
+    /// this to open a direct [`std::fs::File`] handle without buffering the whole file in RAM.
+    ///
+    /// # Errors
+    /// Returns an error on unexpected I/O failure.
+    fn open_raw_stream(&self, rel_path: &str) -> Result<Option<Box<dyn ReadSeek>>> {
+        match self.read_raw_file(rel_path)? {
+            Some(bytes) => Ok(Some(Box::new(Cursor::new(bytes)))),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the local filesystem root directory backing this provider, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn archive_root(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// In-memory archive source backed by [`ArchiveReader<Cursor<Arc<[u8]>>>`].
@@ -162,7 +190,7 @@ mod fs_provider {
 
     use m2_archive::ArchiveReader;
 
-    use super::{ArchiveProvider, MountedArchiveSource, normalize_rel_path};
+    use super::{ArchiveProvider, MountedArchiveSource, ReadSeek, normalize_rel_path};
     use crate::error::Result;
 
     /// Direct-seek file archive source wrapping [`ArchiveReader<File>`].
@@ -249,6 +277,19 @@ mod fs_provider {
                 .ok()
                 .filter(|m| m.is_file())
                 .map(|m| m.len())
+        }
+
+        fn open_raw_stream(&self, rel_path: &str) -> Result<Option<Box<dyn ReadSeek>>> {
+            let path = self.resolve_path(rel_path);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            let file = File::open(path)?;
+            Ok(Some(Box::new(file)))
+        }
+
+        fn archive_root(&self) -> Option<&Path> {
+            Some(&self.data_root)
         }
     }
 }
@@ -414,6 +455,22 @@ impl Vfs {
     /// Checks whether a loose file exists directly under the data root (bypassing mounted archives).
     pub fn exists_raw(&self, rel_path: &str) -> bool {
         self.provider.exists_raw_file(&normalize_rel_path(rel_path))
+    }
+
+    /// Opens a loose (unarchived) file relative to the data root as a seekable stream
+    /// (for example `movie/*.webm`), returning `Ok(None)` if absent.
+    ///
+    /// # Errors
+    /// Returns an error on unexpected I/O failure.
+    pub fn open_raw_stream(&self, rel_path: &str) -> Result<Option<Box<dyn ReadSeek>>> {
+        self.provider.open_raw_stream(&normalize_rel_path(rel_path))
+    }
+
+    /// Returns the local filesystem archive data root directory if backed by [`FsArchiveProvider`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn archive_root(&self) -> Option<&std::path::Path> {
+        self.provider.archive_root()
     }
 
     /// Returns the stored size of a virtual file if known.

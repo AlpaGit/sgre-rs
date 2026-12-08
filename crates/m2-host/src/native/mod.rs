@@ -253,7 +253,7 @@ pub fn register_all_natives(
     register_utility_classes(vm);
 
     graphics::register_graphics_classes(vm, Rc::clone(&scene), Rc::clone(&vfs), psb_classes);
-    text::register_text_classes(vm, Rc::clone(&scene));
+    text::register_text_classes(vm, Rc::clone(&scene), Rc::clone(&vfs));
     motion::register_motion_classes(vm, Rc::clone(&scene), Rc::clone(&vfs));
     input::register_input_classes(vm, Rc::clone(&scene));
     media::register_media_classes(vm, Rc::clone(&scene));
@@ -1487,14 +1487,97 @@ fn register_utility_classes(vm: &mut Vm) {
         .method("print", |_, _| Ok(Value::Null))
         .build();
 
-    // `HitCheckManager` (`0x140072c30`)
+    // `HitCheckManager` (`0x140072c30`, `updateObjectBounds` @ `0x140073310`, `findObjectsInRange` @ `0x140072680`)
+    #[derive(Default)]
+    struct HitCheckState {
+        // Maps registered integer object ID to `[left, top, right, bottom]` world bounds.
+        bounds: std::collections::BTreeMap<i32, [f32; 4]>,
+    }
+
+    fn extract_rect_table(val: Option<&Value>) -> Option<[f32; 4]> {
+        let tbl = val?.as_table()?.borrow();
+        let left = tbl
+            .raw_get_str("left")
+            .as_ref()
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(0.0);
+        let top = tbl
+            .raw_get_str("top")
+            .as_ref()
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(0.0);
+        let right = tbl
+            .raw_get_str("right")
+            .as_ref()
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or_else(|| {
+                left + tbl
+                    .raw_get_str("width")
+                    .as_ref()
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0)
+            });
+        let bottom = tbl
+            .raw_get_str("bottom")
+            .as_ref()
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or_else(|| {
+                top + tbl
+                    .raw_get_str("height")
+                    .as_ref()
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0)
+            });
+        Some([left, top, right, bottom])
+    }
+
     let hit_cls = NativeClassBuilder::new()
+        .userdata(HitCheckState::default)
         .method("constructor", |_, _| Ok(Value::Null))
-        .method("registerObject", |_, _| Ok(Value::Null))
-        .method("unregisterObject", |_, _| Ok(Value::Null))
-        .method("updateObjectBounds", |_, _| Ok(Value::Null))
-        .method("findObjectsInRange", |_, _| {
-            Ok(Value::Array(Rc::new(RefCell::new(Vec::new()))))
+        .method("registerObject", |vm, args| {
+            let id = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+            let rect = extract_rect_table(args.get(vm, 1)).unwrap_or([0.0; 4]);
+            if let Some(i) = args.this(vm).as_instance() {
+                if let Some(st) = i.borrow_mut().userdata_mut::<HitCheckState>() {
+                    st.bounds.insert(id, rect);
+                }
+            }
+            Ok(Value::Null)
+        })
+        .method("unregisterObject", |vm, args| {
+            let id = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+            if let Some(i) = args.this(vm).as_instance() {
+                if let Some(st) = i.borrow_mut().userdata_mut::<HitCheckState>() {
+                    st.bounds.remove(&id);
+                }
+            }
+            Ok(Value::Null)
+        })
+        .method("updateObjectBounds", |vm, args| {
+            let id = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+            if let Some(rect) = extract_rect_table(args.get(vm, 1)) {
+                if let Some(i) = args.this(vm).as_instance() {
+                    if let Some(st) = i.borrow_mut().userdata_mut::<HitCheckState>() {
+                        st.bounds.insert(id, rect);
+                    }
+                }
+            }
+            Ok(Value::Null)
+        })
+        .method("findObjectsInRange", |vm, args| {
+            let mut hits = Vec::new();
+            if let Some(q) = extract_rect_table(args.get(vm, 0)) {
+                if let Some(i) = args.this(vm).as_instance() {
+                    if let Some(st) = i.borrow().userdata_ref::<HitCheckState>() {
+                        for (&id, b) in &st.bounds {
+                            if b[0] <= q[2] && b[2] >= q[0] && b[1] <= q[3] && b[3] >= q[1] {
+                                hits.push(Value::Int(id));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Value::Array(Rc::new(RefCell::new(hits))))
         })
         .build();
 

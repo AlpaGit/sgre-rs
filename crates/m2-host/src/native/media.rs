@@ -1,25 +1,34 @@
 //! M2LIB `Sound` (`0x140386fa0`), `MovieDecoder` (`0x14008a720`), `Movie` (`0x140385d20`),
 //! `DrawMovie` (`0x140074a10`), and `LayerMovie` (`0x140073ab0`) native classes.
 //!
-//! Records all audio commands (BGM/SE/voice) and advances movie playback cleanly per frame so
-//! headless script execution never deadlocks waiting for an opening or prologue video to finish.
+//! Records all audio commands (BGM/SE/voice/fades/volume/mute) into [`SceneGraph::sound`] for
+//! `m2-audio` consumption via [`crate::Host::drain_sound_commands`], and tracks movie hierarchy,
+//! transforms, opacity tweens, and playback state (supporting both headless timers and external
+//! WebM clocks via [`crate::Host::sync_movie_state`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use m2_squirrel::{NativeClassBuilder, Value, Vm};
 
+use crate::native::graphics::layer_id_of;
 use crate::scene::{HostEvent, MovieNode, SceneGraph, SoundCommand, SoundVoice};
+use crate::tween::{TweenTarget, TweenValue};
 
 /// Userdata handle stored in `MovieDecoder` / `Movie` / `DrawMovie` / `LayerMovie` instances.
 struct MovieHandle {
     id: u64,
+    owner_val: Value,
 }
 
 /// Registers `Sound`, `MovieDecoder`, `Movie`, `DrawMovie`, and `LayerMovie` into `vm`.
 pub fn register_media_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
     register_sound_class(vm, Rc::clone(&scene));
     register_movie_classes(vm, scene);
+}
+
+fn push_sound_cmd(sg: &mut SceneGraph, cmd: SoundCommand) {
+    sg.sound.command_log.push(cmd);
 }
 
 fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
@@ -39,7 +48,23 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                sc.borrow_mut().sound.loaded_archives.insert(name, true);
+                let mut sg = sc.borrow_mut();
+                sg.sound.loaded_archives.insert(name.clone(), true);
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "loadArchive",
+                        handle: 0,
+                        group: 0,
+                        archive: name,
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Bool(true))
             }
         })
@@ -47,7 +72,23 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             let sc = s();
             move |vm, args| {
                 if let Some(name) = args.get(vm, 0).and_then(Value::as_str) {
-                    sc.borrow_mut().sound.loaded_archives.remove(name);
+                    let mut sg = sc.borrow_mut();
+                    sg.sound.loaded_archives.remove(name);
+                    push_sound_cmd(
+                        &mut sg,
+                        SoundCommand {
+                            kind: "unloadArchive",
+                            handle: 0,
+                            group: 0,
+                            archive: name.to_owned(),
+                            label: String::new(),
+                            volume: 1.0,
+                            pitch: 1.0,
+                            pan: 0.0,
+                            fade_ms: 0.0,
+                            looping: false,
+                        },
+                    );
                 }
                 Ok(Value::Null)
             }
@@ -75,7 +116,23 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                sc.borrow_mut().sound.loaded_archives.insert(name, true);
+                let mut sg = sc.borrow_mut();
+                sg.sound.loaded_archives.insert(name.clone(), true);
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "loadArchive",
+                        handle: 0,
+                        group: 0,
+                        archive: name,
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Bool(true))
             }
         })
@@ -83,7 +140,23 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             let sc = s();
             move |vm, args| {
                 if let Some(name) = args.get(vm, 0).and_then(Value::as_str) {
-                    sc.borrow_mut().sound.loaded_archives.remove(name);
+                    let mut sg = sc.borrow_mut();
+                    sg.sound.loaded_archives.remove(name);
+                    push_sound_cmd(
+                        &mut sg,
+                        SoundCommand {
+                            kind: "unloadArchive",
+                            handle: 0,
+                            group: 0,
+                            archive: name.to_owned(),
+                            label: String::new(),
+                            volume: 1.0,
+                            pitch: 1.0,
+                            pan: 0.0,
+                            fade_ms: 0.0,
+                            looping: false,
+                        },
+                    );
                 }
                 Ok(Value::Null)
             }
@@ -117,7 +190,6 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     Some(lbl) => (a0, lbl),
                     None => (String::new(), a0),
                 };
-                // Optional looping / volume parameters may appear at arg 2..4
                 let looping = args.get(vm, 2).is_some_and(Value::is_truthy);
                 let mut sg = sc.borrow_mut();
                 let handle = sg.sound.next_handle;
@@ -135,16 +207,24 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                         playing: true,
                         paused: false,
                         looping,
+                        level: 0.0,
                     },
                 );
-                sg.sound.command_log.push(SoundCommand {
-                    kind: "playVoice",
-                    handle,
-                    archive: archive.clone(),
-                    label: label.clone(),
-                    volume: 1.0,
-                    looping,
-                });
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "playVoice",
+                        handle,
+                        group: 0,
+                        archive: archive.clone(),
+                        label: label.clone(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping,
+                    },
+                );
                 sg.events.push(HostEvent::SoundPlayed {
                     handle,
                     archive,
@@ -176,9 +256,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             let sc = s();
             move |vm, args| {
                 let h = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.playing = false;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "stopVoice",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 0.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -186,9 +282,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             let sc = s();
             move |vm, args| {
                 let h = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.paused = true;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "pauseVoice",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -196,9 +308,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             let sc = s();
             move |vm, args| {
                 let h = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.paused = false;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "resumeVoice",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -210,9 +338,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.volume = vol;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setVoiceVolume",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -224,9 +368,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.pitch = p;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setVoicePitch",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: p,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -238,9 +398,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.pan = p;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setVoicePan",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: p,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -250,9 +426,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             move |vm, args| {
                 let h = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
                 let g = args.get(vm, 1).and_then(Value::to_numeric_i32).unwrap_or(0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
+                let mut sg = sc.borrow_mut();
+                if let Some(v) = sg.sound.voices.get_mut(&h) {
                     v.group = g;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setVoiceGroup",
+                        handle: h,
+                        group: g,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -266,7 +458,23 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
-                sc.borrow_mut().sound.group_volumes.insert(g, vol);
+                let mut sg = sc.borrow_mut();
+                sg.sound.group_volumes.insert(g, vol);
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setGroupVolume",
+                        handle: 0,
+                        group: g,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -288,16 +496,86 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             let sc = s();
             move |vm, args| {
                 let g = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
-                for v in sc.borrow_mut().sound.voices.values_mut() {
+                let mut sg = sc.borrow_mut();
+                for v in sg.sound.voices.values_mut() {
                     if v.group == g {
                         v.playing = false;
                     }
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "stopGroup",
+                        handle: 0,
+                        group: g,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 0.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
-        .method("pauseGroup", |_, _| Ok(Value::Null))
-        .method("resumeGroup", |_, _| Ok(Value::Null))
+        .method("pauseGroup", {
+            let sc = s();
+            move |vm, args| {
+                let g = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                for v in sg.sound.voices.values_mut() {
+                    if v.group == g {
+                        v.paused = true;
+                    }
+                }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "pauseGroup",
+                        handle: 0,
+                        group: g,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
+        .method("resumeGroup", {
+            let sc = s();
+            move |vm, args| {
+                let g = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                for v in sg.sound.voices.values_mut() {
+                    if v.group == g {
+                        v.paused = false;
+                    }
+                }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "resumeGroup",
+                        handle: 0,
+                        group: g,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
         .method("setArchiveVolume", {
             let sc = s();
             move |vm, args| {
@@ -310,7 +588,23 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
-                sc.borrow_mut().sound.archive_volumes.insert(a, vol);
+                let mut sg = sc.borrow_mut();
+                sg.sound.archive_volumes.insert(a.clone(), vol);
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setArchiveVolume",
+                        handle: 0,
+                        group: 0,
+                        archive: a,
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -331,12 +625,32 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
         .method("stopArchive", {
             let sc = s();
             move |vm, args| {
-                let a = args.get(vm, 0).and_then(Value::as_str).unwrap_or("");
-                for v in sc.borrow_mut().sound.voices.values_mut() {
+                let a = args
+                    .get(vm, 0)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut sg = sc.borrow_mut();
+                for v in sg.sound.voices.values_mut() {
                     if v.archive == a {
                         v.playing = false;
                     }
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "stopArchive",
+                        handle: 0,
+                        group: 0,
+                        archive: a,
+                        label: String::new(),
+                        volume: 0.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -345,10 +659,27 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
         .method("setMasterVolume", {
             let sc = s();
             move |vm, args| {
-                sc.borrow_mut().sound.master_volume = args
+                let vol = args
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
+                let mut sg = sc.borrow_mut();
+                sg.sound.master_volume = vol;
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setMasterVolume",
+                        handle: 0,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -359,7 +690,24 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
         .method("setMute", {
             let sc = s();
             move |vm, args| {
-                sc.borrow_mut().sound.muted = args.bool(vm, 0);
+                let muted = args.bool(vm, 0);
+                let mut sg = sc.borrow_mut();
+                sg.sound.muted = muted;
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "setMute",
+                        handle: 0,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: if muted { 0.0 } else { 1.0 },
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -370,9 +718,25 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
         .method("stopAll", {
             let sc = s();
             move |_, _| {
-                for v in sc.borrow_mut().sound.voices.values_mut() {
+                let mut sg = sc.borrow_mut();
+                for v in sg.sound.voices.values_mut() {
                     v.playing = false;
                 }
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "stopAll",
+                        handle: 0,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 0.0,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: 0.0,
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
@@ -386,17 +750,247 @@ fn register_sound_class(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(1.0);
-                if let Some(v) = sc.borrow_mut().sound.voices.get_mut(&h) {
-                    v.volume = vol;
-                }
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                let start = sg.sound.voices.get(&h).map_or(1.0, |v| v.volume);
+                sg.start_tween(
+                    TweenTarget::SoundVoiceVolume(h),
+                    TweenValue::F1(start),
+                    TweenValue::F1(vol),
+                    ticks,
+                    0.0,
+                    accel,
+                );
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "animateVoiceVolume",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: ticks * (1000.0 / 60.0),
+                        looping: false,
+                    },
+                );
                 Ok(Value::Null)
             }
         })
-        .method("animateVoicePitch", |_, _| Ok(Value::Null))
-        .method("animateVoicePan", |_, _| Ok(Value::Null))
-        .method("animateGroupVolume", |_, _| Ok(Value::Null))
-        .method("animateArchiveVolume", |_, _| Ok(Value::Null))
-        .method("animateMasterVolume", |_, _| Ok(Value::Null))
+        .method("animateVoicePitch", {
+            let sc = s();
+            move |vm, args| {
+                let h = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let pitch = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                let start = sg.sound.voices.get(&h).map_or(1.0, |v| v.pitch);
+                sg.start_tween(
+                    TweenTarget::SoundVoicePitch(h),
+                    TweenValue::F1(start),
+                    TweenValue::F1(pitch),
+                    ticks,
+                    0.0,
+                    accel,
+                );
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "animateVoicePitch",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch,
+                        pan: 0.0,
+                        fade_ms: ticks * (1000.0 / 60.0),
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
+        .method("animateVoicePan", {
+            let sc = s();
+            move |vm, args| {
+                let h = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let pan = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                let start = sg.sound.voices.get(&h).map_or(0.0, |v| v.pan);
+                sg.start_tween(
+                    TweenTarget::SoundVoicePan(h),
+                    TweenValue::F1(start),
+                    TweenValue::F1(pan),
+                    ticks,
+                    0.0,
+                    accel,
+                );
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "animateVoicePan",
+                        handle: h,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        pan,
+                        fade_ms: ticks * (1000.0 / 60.0),
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
+        .method("animateGroupVolume", {
+            let sc = s();
+            move |vm, args| {
+                let g = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let vol = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                let start = sg.sound.group_volumes.get(&g).copied().unwrap_or(1.0);
+                sg.start_tween(
+                    TweenTarget::SoundGroupVolume(g),
+                    TweenValue::F1(start),
+                    TweenValue::F1(vol),
+                    ticks,
+                    0.0,
+                    accel,
+                );
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "animateGroupVolume",
+                        handle: 0,
+                        group: g,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: ticks * (1000.0 / 60.0),
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
+        .method("animateArchiveVolume", {
+            let sc = s();
+            move |vm, args| {
+                let a = args
+                    .get(vm, 0)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let vol = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 2)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 3).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                let start = sg.sound.archive_volumes.get(&a).copied().unwrap_or(1.0);
+                sg.start_tween(
+                    TweenTarget::SoundArchiveVolume(a.clone()),
+                    TweenValue::F1(start),
+                    TweenValue::F1(vol),
+                    ticks,
+                    0.0,
+                    accel,
+                );
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "animateArchiveVolume",
+                        handle: 0,
+                        group: 0,
+                        archive: a,
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: ticks * (1000.0 / 60.0),
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
+        .method("animateMasterVolume", {
+            let sc = s();
+            move |vm, args| {
+                let vol = args
+                    .get(vm, 0)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(1.0);
+                let ticks = args
+                    .get(vm, 1)
+                    .and_then(Value::to_numeric_f32)
+                    .unwrap_or(0.0);
+                let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                let mut sg = sc.borrow_mut();
+                let start = sg.sound.master_volume;
+                sg.start_tween(
+                    TweenTarget::SoundMasterVolume,
+                    TweenValue::F1(start),
+                    TweenValue::F1(vol),
+                    ticks,
+                    0.0,
+                    accel,
+                );
+                push_sound_cmd(
+                    &mut sg,
+                    SoundCommand {
+                        kind: "animateMasterVolume",
+                        handle: 0,
+                        group: 0,
+                        archive: String::new(),
+                        label: String::new(),
+                        volume: vol,
+                        pitch: 1.0,
+                        pan: 0.0,
+                        fade_ms: ticks * (1000.0 / 60.0),
+                        looping: false,
+                    },
+                );
+                Ok(Value::Null)
+            }
+        })
         .method("connectResourceCache", |_, _| Ok(Value::Null))
         .method("disconnectResourceCache", |_, _| Ok(Value::Null))
         .build();
@@ -411,6 +1005,10 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             .method("constructor", {
                 let sc = s();
                 move |vm, args| {
+                    let owner_arg = (0..args.len())
+                        .find_map(|i| args.get(vm, i).filter(|v| layer_id_of(v).is_some()))
+                        .cloned();
+                    let owner_id = owner_arg.as_ref().and_then(layer_id_of);
                     let path = (0..args.len())
                         .find_map(|i| {
                             args.get(vm, i)
@@ -428,6 +1026,10 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                         id,
                         MovieNode {
                             id,
+                            owner_id,
+                            layer_id: owner_id,
+                            priority: 0,
+                            resource_path: path.clone(),
                             path,
                             playing: false,
                             paused: false,
@@ -435,6 +1037,11 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                             elapsed_ms: 0.0,
                             duration_ms: dur,
                             volume: 1.0,
+                            x: 0.0,
+                            y: 0.0,
+                            scale_x: 1.0,
+                            scale_y: 1.0,
+                            rot: 0.0,
                             width: w,
                             height: h,
                             use_alpha: false,
@@ -443,9 +1050,63 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                         },
                     );
                     if let Some(inst) = args.this(vm).as_instance().cloned() {
-                        inst.borrow_mut().set_userdata(MovieHandle { id });
+                        inst.borrow_mut().set_userdata(MovieHandle {
+                            id,
+                            owner_val: owner_arg.unwrap_or(Value::Null),
+                        });
                     }
                     Ok(Value::Null)
+                }
+            })
+            .method("setOwner", {
+                let sc = s();
+                move |vm, args| {
+                    let owner = args.get_or_null(vm, 0).clone();
+                    let oid = layer_id_of(&owner);
+                    if let Some(inst) = args.this(vm).as_instance().cloned() {
+                        let mut g = inst.borrow_mut();
+                        if let Some(h) = g.userdata_mut::<MovieHandle>() {
+                            h.owner_val = owner;
+                            if let Some(m) = sc.borrow_mut().movies.get_mut(&h.id) {
+                                m.owner_id = oid;
+                                m.layer_id = oid;
+                            }
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("getOwner", |vm, args| {
+                let owner = args
+                    .this(vm)
+                    .as_instance()
+                    .and_then(|i| {
+                        i.borrow()
+                            .userdata_ref::<MovieHandle>()
+                            .map(|h| h.owner_val.clone())
+                    })
+                    .unwrap_or(Value::Null);
+                Ok(owner)
+            })
+            .method("setPriority", {
+                let sc = s();
+                move |vm, args| {
+                    let p = args.get(vm, 0).and_then(Value::to_numeric_i32).unwrap_or(0);
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        if let Some(m) = sc.borrow_mut().movies.get_mut(&id) {
+                            m.priority = p;
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("getPriority", {
+                let sc = s();
+                move |vm, args| {
+                    let p = movie_id(args.this(vm))
+                        .and_then(|id| sc.borrow().movies.get(&id).map(|m| m.priority))
+                        .unwrap_or(0);
+                    Ok(Value::Int(p))
                 }
             })
             .method("open", {
@@ -459,6 +1120,7 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     if let Some(id) = movie_id(args.this(vm)) {
                         let mut sg = sc.borrow_mut();
                         if let Some(m) = sg.movies.get_mut(&id) {
+                            m.resource_path = path.clone();
                             m.path = path;
                             m.elapsed_ms = 0.0;
                             m.playing = false;
@@ -499,6 +1161,7 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                         let started_path = if let Some(m) = sg.movies.get_mut(&id) {
                             if let Some(p) = opt_path {
                                 if !p.is_empty() {
+                                    m.resource_path = p.clone();
                                     m.path = p;
                                 }
                             }
@@ -752,11 +1415,124 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                     Ok(Value::Float(o))
                 }
             })
-            .method("animateOpacity", |_, _| Ok(Value::Null))
-            .method("setOffset", |_, _| Ok(Value::Null))
-            .method("setScale", |_, _| Ok(Value::Null))
-            .method("setRot", |_, _| Ok(Value::Null))
-            .method("setPrimaryScale", |_, _| Ok(Value::Null))
+            .method("animateOpacity", {
+                let sc = s();
+                move |vm, args| {
+                    let target = args
+                        .get(vm, 0)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(1.0);
+                    let ticks = args
+                        .get(vm, 1)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(0.0);
+                    let accel = args.get(vm, 2).and_then(Value::to_numeric_i32).unwrap_or(0);
+                    let delay = args
+                        .get(vm, 3)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(0.0);
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        let mut sg = sc.borrow_mut();
+                        let start = sg.movies.get(&id).map_or(1.0, |m| m.opacity);
+                        sg.start_tween(
+                            TweenTarget::MovieOpacity(id),
+                            TweenValue::F1(start),
+                            TweenValue::F1(target),
+                            ticks,
+                            delay,
+                            accel,
+                        );
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("stopAnime", {
+                let sc = s();
+                move |vm, args| {
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        sc.borrow_mut().stop_tweens(id);
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("getAnimating", {
+                let sc = s();
+                move |vm, args| {
+                    let a = movie_id(args.this(vm)).is_some_and(|id| sc.borrow().is_animating(id));
+                    Ok(Value::Bool(a))
+                }
+            })
+            .method("setOffset", {
+                let sc = s();
+                move |vm, args| {
+                    let x = args
+                        .get(vm, 0)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(0.0);
+                    let y = args
+                        .get(vm, 1)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(0.0);
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        if let Some(m) = sc.borrow_mut().movies.get_mut(&id) {
+                            m.x = x;
+                            m.y = y;
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("setScale", {
+                let sc = s();
+                move |vm, args| {
+                    let sx = args
+                        .get(vm, 0)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(1.0);
+                    let sy = args
+                        .get(vm, 1)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(sx);
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        if let Some(m) = sc.borrow_mut().movies.get_mut(&id) {
+                            m.scale_x = sx;
+                            m.scale_y = sy;
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("setRot", {
+                let sc = s();
+                move |vm, args| {
+                    let rot = args
+                        .get(vm, 0)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(0.0);
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        if let Some(m) = sc.borrow_mut().movies.get_mut(&id) {
+                            m.rot = rot;
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+            })
+            .method("setPrimaryScale", {
+                let sc = s();
+                move |vm, args| {
+                    let s = args
+                        .get(vm, 0)
+                        .and_then(Value::to_numeric_f32)
+                        .unwrap_or(1.0);
+                    if let Some(id) = movie_id(args.this(vm)) {
+                        if let Some(m) = sc.borrow_mut().movies.get_mut(&id) {
+                            m.scale_x = s;
+                            m.scale_y = s;
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+            })
             .method("setBackground", |_, _| Ok(Value::Null))
             .method("getBackground", |_, _| Ok(Value::Bool(false)))
             .method("drawTo", |_, _| Ok(Value::Bool(true)))

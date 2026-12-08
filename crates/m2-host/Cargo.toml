@@ -8,6 +8,8 @@ description = "Portable M2LIB host runtime (VFS, PSB bridge, cooperative threads
 
 [dependencies]
 m2-archive = { path = "../m2-archive" }
+m2-media = { path = "../m2-media" }
+m2-motion = { path = "../m2-motion" }
 m2-squirrel = { path = "../m2-squirrel" }
 thiserror.workspace = true
 tracing.workspace = true
