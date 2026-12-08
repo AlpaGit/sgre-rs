@@ -43,6 +43,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "m2-audio"
+version = "0.1.0"
+dependencies = [
+ "m2-archive",
+ "m2-media",
+ "thiserror",
+]
+
+[[package]]
 name = "m2-host"
 version = "0.1.0"
 dependencies = [
