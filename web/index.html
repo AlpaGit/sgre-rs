@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07090d">
+  <title>STEINS;GATE RE:BOOT | Web Runtime (sgre-rs)</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-scanlines" aria-hidden="true"></div>
+
+  <!-- Non-intrusive pack update notification -->
+  <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+    <span class="update-dot" aria-hidden="true"></span>
+    <span id="update-banner-text">Nouvelle version du pack disponible.</span>
+    <button id="update-reload-btn" class="btn btn-amber btn-xs" type="button">Mettre a jour</button>
+    <button id="update-dismiss-btn" class="btn btn-ghost btn-xs" type="button" aria-label="Fermer">Ignorer</button>
+  </div>
+
+  <!-- Launcher / Onboarding Screen -->
+  <main id="launcher" class="launcher">
+    <section class="console-shell" aria-label="STEINS;GATE RE:BOOT Web Launcher">
+      <header class="console-header">
+        <div class="title-block">
+          <p class="eyebrow">FUTURE GADGET LAB // RUNTIME RUST + WEBASSEMBLY</p>
+          <h1>STEINS;GATE <span class="accent-reboot">RE:BOOT</span></h1>
+          <p class="subtitle">
+            Moteur open source <code>sgre-rs</code> executant M2LIB, E-mote et Squirrel 2.2.4
+            directement dans le navigateur (WebGPU / WebGL2, WebAudio 48 kHz).
+          </p>
+        </div>
+
+        <!-- Inline SVG Nixie Divergence Meter Badge -->
+        <div class="divergence-meter" aria-label="Divergence Meter 1.048596">
+          <div class="meter-label">WORLDLINE DIVERGENCE</div>
+          <svg class="nixie-svg" viewBox="0 0 264 52" width="264" height="52" role="img" aria-label="1.048596">
+            <defs>
+              <linearGradient id="tubeGlass" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#1c140d"/>
+                <stop offset="50%" stop-color="#120c08"/>
+                <stop offset="100%" stop-color="#21160c"/>
+              </linearGradient>
+              <filter id="nixieGlow" x="-25%" y="-25%" width="150%" height="150%">
+                <feGaussianBlur stdDeviation="2.1" result="blur"/>
+                <feMerge>
+                  <feMergeNode in="blur"/>
+                  <feMergeNode in="SourceGraphic"/>
+                </feMerge>
+              </filter>
+            </defs>
+            <g class="nixie-tubes" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="28" font-weight="700" text-anchor="middle">
+              <rect x="2" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="35" y="4" width="16" height="44" rx="4" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="56" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="89" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="122" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="155" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="188" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <rect x="221" y="4" width="28" height="44" rx="5" fill="url(#tubeGlass)" stroke="#493118"/>
+              <text x="16" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">1</text>
+              <text x="43" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">.</text>
+              <text x="70" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">0</text>
+              <text x="103" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">4</text>
+              <text x="136" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">8</text>
+              <text x="169" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">5</text>
+              <text x="202" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">9</text>
+              <text x="235" y="36" fill="#ff9e2c" filter="url(#nixieGlow)">6</text>
+            </g>
+          </svg>
+        </div>
+      </header>
+
+      <!-- Mode: Checking / Probing manifest -->
+      <div id="probe-panel" class="panel">
+        <div class="probe-row">
+          <span class="spinner" aria-hidden="true"></span>
+          <span>Detection de la source de donnees et initialisation WebAssembly...</span>
+        </div>
+      </div>
+
+      <!-- Mode A: Hosted Pack Streaming (auto-selected when /pack/manifest.json returns 200) -->
+      <section id="streaming-panel" class="panel hidden" aria-label="Mode Streaming">
+        <div class="panel-head">
+          <div>
+            <span class="badge badge-cyan">STREAMING HTTP 206</span>
+            <span id="stream-version-badge" class="badge badge-dim">v-</span>
+          </div>
+          <button id="switch-to-local-btn" class="link-btn" type="button">
+            Utiliser un dossier Steam local
+          </button>
+        </div>
+
+        <p class="panel-lead">
+          Pack distant detecte. Les archives volumineuses sont lues a la demande par tranches HTTP
+          sans charger plusieurs gigaoctets en memoire, avec sauvegardes locales persistantes.
+        </p>
+
+        <div id="stream-seed-row" class="field-row hidden">
+          <label for="stream-seed-input">Cle / graine d'archive (non fournie par le manifeste)</label>
+          <input id="stream-seed-input" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="Saisissez la graine si requise par votre serveur">
+        </div>
+
+        <div class="controls-grid">
+          <div class="field-inline">
+            <label for="stream-lang-select">Langue du jeu</label>
+            <select id="stream-lang-select">
+              <option value="en" selected>English (EN)</option>
+              <option value="ja">Japanese (JA)</option>
+            </select>
+          </div>
+
+          <div class="cta-group">
+            <button id="stream-play-btn" class="btn btn-primary btn-lg" type="button">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <path d="M5 3.5L16.5 10L5 16.5V3.5Z"/>
+              </svg>
+              Jouer
+            </button>
+            <a id="apk-download-btn" class="btn btn-outline hidden" href="/sgre.apk" download>
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5M4 15.5h12"/>
+              </svg>
+              Telecharger l'APK Android
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mode B: Local Steam Folder (default when no hosted pack is present) -->
+      <section id="local-panel" class="panel hidden" aria-label="Mode Dossier Steam Local">
+        <div class="panel-head">
+          <div>
+            <span class="badge badge-amber">100% LOCAL DANS LE NAVIGATEUR</span>
+            <span class="badge badge-dim">ZERO UPLOAD SERVEUR</span>
+          </div>
+          <button id="switch-to-stream-btn" class="link-btn hidden" type="button">
+            Revenir au pack streaming
+          </button>
+        </div>
+
+        <p class="panel-lead">
+          Selectionnez votre dossier Steam local <code>SGRE</code> (contenant <code>wind3d11data/</code>
+          et <code>sgre_steam.exe</code>). Aucune donnee ne quitte votre appareil : les fichiers sont
+          lus localement par tranches sur demande.
+        </p>
+
+        <div class="picker-actions">
+          <button id="pick-dir-btn" class="btn btn-amber" type="button">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h4l1.5 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z"/>
+            </svg>
+            Choisir le dossier Steam SGRE
+          </button>
+          <button id="pick-fallback-btn" class="btn btn-outline" type="button">
+            Mode compatibilite (Firefox / Safari)
+          </button>
+          <input id="dir-input-fallback" class="sr-only" type="file" webkitdirectory directory multiple>
+        </div>
+
+        <div id="local-summary" class="file-summary hidden">
+          <div class="summary-item">
+            <span class="summary-k">Archives</span>
+            <span id="summary-archives" class="summary-v">0</span>
+          </div>
+          <div class="summary-item">
+            <span class="summary-k">Videos WebM</span>
+            <span id="summary-movies" class="summary-v">0</span>
+          </div>
+          <div class="summary-item">
+            <span class="summary-k">Graine (sgre_steam.exe)</span>
+            <span id="summary-seed" class="summary-v">En attente</span>
+          </div>
+        </div>
+
+        <div class="controls-grid">
+          <div class="field-row">
+            <label for="local-seed-input">Graine manuelle (optionnel si <code>sgre_steam.exe</code> est absent)</label>
+            <input id="local-seed-input" type="password" autocomplete="off" spellcheck="false"
+                   placeholder="Extraite automatiquement en lecture seule depuis sgre_steam.exe">
+          </div>
+
+          <div class="field-inline">
+            <label for="local-lang-select">Langue du jeu</label>
+            <select id="local-lang-select">
+              <option value="en" selected>English (EN)</option>
+              <option value="ja">Japanese (JA)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="launch-row">
+          <button id="local-play-btn" class="btn btn-primary btn-lg" type="button" disabled>
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M5 3.5L16.5 10L5 16.5V3.5Z"/>
+            </svg>
+            Lancer le jeu
+          </button>
+        </div>
+      </section>
+
+      <!-- Progress & Error readout -->
+      <div id="status-box" class="status-box hidden" role="status" aria-live="polite">
+        <div class="status-top">
+          <span id="status-text">Preparation...</span>
+          <span id="status-pct" class="mono"></span>
+        </div>
+        <div class="progress-track">
+          <div id="status-bar" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <div id="error-box" class="error-box hidden" role="alert"></div>
+
+      <!-- Footer: Saves backup + Controls cheatsheet -->
+      <footer class="console-footer">
+        <div class="save-tools">
+          <span class="footer-label">Sauvegardes navigateur</span>
+          <button id="launcher-export-saves" class="btn btn-ghost btn-xs" type="button">Exporter JSON</button>
+          <button id="launcher-import-saves" class="btn btn-ghost btn-xs" type="button">Importer JSON</button>
+          <input id="save-import-input" class="sr-only" type="file" accept="application/json,.json">
+        </div>
+        <div class="controls-hint">
+          <span>Clavier : Entree/Espace (OK), Echap/X (Retour), Fleches/WASD, B (Log), Tab (Skip), M (Menu), F11 (Plein ecran)</span>
+          <span>Tactile : Tap (OK), 2 doigts (Retour), Glisser haut (Log)</span>
+        </div>
+      </footer>
+    </section>
+  </main>
+
+  <!-- Full-viewport Game Stage -->
+  <section id="stage" class="stage hidden" aria-label="Ecran de jeu STEINS;GATE RE:BOOT">
+    <canvas id="game-canvas" class="game-canvas" tabindex="0"></canvas>
+
+    <!-- Auto-hiding top HUD bar -->
+    <div id="hud-bar" class="hud-bar">
+      <div class="hud-left">
+        <span class="hud-title">S;G RE:BOOT</span>
+        <span id="hud-telemetry" class="hud-pill mono">--</span>
+      </div>
+      <div class="hud-right">
+        <button id="hud-mute-btn" class="hud-icon-btn" type="button" title="Couper / retablir le son" aria-label="Son">
+          <svg id="icon-vol-on" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M3 8h3.5L11 4.5v11L6.5 12H3V8Z"/>
+            <path d="M14 7.2a4.2 4.2 0 0 1 0 5.6M16.3 5a7 7 0 0 1 0 10"/>
+          </svg>
+          <svg id="icon-vol-off" class="hidden" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M3 8h3.5L11 4.5v11L6.5 12H3V8Z"/>
+            <path d="M14 7.5l4 5m0-5l-4 5"/>
+          </svg>
+        </button>
+        <input id="hud-volume" class="vol-slider" type="range" min="0" max="1" step="0.02" value="0.85" aria-label="Volume">
+        <button id="hud-touch-toggle" class="btn btn-ghost btn-xs" type="button" title="Afficher les boutons tactiles">Tactile</button>
+        <button id="hud-export-saves" class="btn btn-ghost btn-xs" type="button" title="Exporter sauvegardes">Export</button>
+        <button id="hud-import-saves" class="btn btn-ghost btn-xs" type="button" title="Importer sauvegardes">Import</button>
+        <button id="hud-fullscreen-btn" class="btn btn-ghost btn-xs" type="button" title="Plein ecran (F11)">Plein ecran</button>
+        <button id="hud-exit-btn" class="btn btn-danger btn-xs" type="button" title="Quitter vers l'accueil">Quitter</button>
+      </div>
+    </div>
+
+    <!-- Discrete Mobile / Touch Controls Overlay -->
+    <div id="touch-hud" class="touch-hud" aria-label="Controles tactiles">
+      <button class="touch-pill" data-mask="2" type="button">Retour</button>
+      <button class="touch-pill" data-mask="512" type="button">Log</button>
+      <button class="touch-pill" data-mask="256" type="button">Skip</button>
+      <button class="touch-pill" data-mask="8" type="button">Menu</button>
+    </div>
+
+    <!-- Toast feedback inside game stage -->
+    <div id="stage-toast" class="stage-toast hidden" role="status" aria-live="polite"></div>
+  </section>
+
+  <!-- Hidden offscreen video sink (kept 2x2 non-display:none so browser hardware decoder never stalls) -->
+  <div id="video-sink" class="video-sink" aria-hidden="true"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

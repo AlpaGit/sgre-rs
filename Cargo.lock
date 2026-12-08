@@ -1928,6 +1928,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgre-web"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "m2-archive",
+ "m2-audio",
+ "m2-host",
+ "m2-media",
+ "m2-render",
+ "thiserror 2.0.21",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
