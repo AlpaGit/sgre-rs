@@ -1954,13 +1954,32 @@ mod sgre_real {
                 .values()
                 .find(|mv| mv.playing && mv.path.contains("prologue01"))
                 .expect("clicking NEW GAME must start playing movie/prologue01*.webm");
-            assert!(
-                sc4.layers.values().any(|l| {
+            let movie_layer = sc4
+                .layers
+                .values()
+                .find(|l| {
                     l.visible
                         && l.kind == m2_host::LayerKind::LayerRawTex
                         && l.movie_id == Some(prologue_mv.id)
-                }),
-                "prologue01 movie must be bound to a visible LayerRawTex"
+                })
+                .expect("prologue01 movie must be bound to a visible LayerRawTex");
+            let bg_layer = sc4
+                .layers
+                .values()
+                .find(|l| {
+                    l.visible
+                        && l.resource_path
+                            .as_deref()
+                            .is_some_and(|p| p.contains("bg_black"))
+                })
+                .expect("bg_black background layer");
+            let movie_owner = movie_layer.owner_id.expect("movie layer owner");
+            let bg_owner = bg_layer.owner_id.expect("bg_black layer owner");
+            assert!(
+                sc4.layer_sort_z(bg_owner) > sc4.layer_sort_z(movie_owner),
+                "bg_black AffineLayer (z={}) must sort behind prologue01 AffineLayer (z={}) per sub_14005a3e0",
+                sc4.layer_sort_z(bg_owner),
+                sc4.layer_sort_z(movie_owner),
             );
         }
     }

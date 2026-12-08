@@ -180,6 +180,12 @@ pub struct LayerNode {
     pub origin_y: f32,
     pub offset_x: f32,
     pub offset_y: f32,
+    /// `AffineLayer` Z depth (`setZpos` / `setDepth` @ `0x14005d9f0`), `offsetz`, `originz`, and
+    /// linked parent layer (`setLink`) used for Z-order sorting (`sub_14005a3e0`).
+    pub z_pos: f32,
+    pub offset_z: f32,
+    pub origin_z: f32,
+    pub link_layer_id: Option<u64>,
     pub width: f32,
     pub height: f32,
     pub scale_x: f32,
@@ -741,6 +747,10 @@ impl SceneGraph {
                 origin_y: 0.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
+                z_pos: 0.0,
+                offset_z: 0.0,
+                origin_z: 0.0,
+                link_layer_id: None,
                 width: self.width as f32,
                 height: self.height as f32,
                 scale_x: 1.0,
@@ -764,6 +774,34 @@ impl SceneGraph {
             },
         );
         id
+    }
+
+    /// Walks up the `link_layer_id` chain to compute `SQAffineLayer::getCalczpos` (`0x14005a090`).
+    pub fn layer_calc_zpos(&self, layer_id: u64) -> f32 {
+        let mut sum = 0.0f32;
+        let mut cur = Some(layer_id);
+        let mut guard = 0u8;
+        while let Some(id) = cur {
+            if guard >= 32 {
+                break;
+            }
+            guard += 1;
+            let Some(node) = self.layers.get(&id) else {
+                break;
+            };
+            sum += node.z_pos;
+            cur = node.link_layer_id;
+        }
+        sum
+    }
+
+    /// Computes the total Z-sort key (`getCalczpos + offsetz + originz`) used by `sub_14005a3e0`.
+    /// Larger values render further back (drawn earlier).
+    pub fn layer_sort_z(&self, layer_id: u64) -> f32 {
+        let Some(node) = self.layers.get(&layer_id) else {
+            return 0.0;
+        };
+        self.layer_calc_zpos(layer_id) + node.offset_z + node.origin_z
     }
 
     /// Walks up the `owner_id` chain from `layer_id` to accumulate its world `(x, y)` translation.

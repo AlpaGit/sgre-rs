@@ -68,6 +68,8 @@ enum ChildKind {
 struct SceneChild {
     /// Root sorting bucket: `Screen` (`0`) renders behind main UI `LayerFolder` (`1`).
     root_bucket: u8,
+    /// `SQAffineLayer` depth (`sub_14005a3e0`): larger Z renders further back (drawn first).
+    z_sort: f32,
     priority: i32,
     kind: ChildKind,
     id: u64,
@@ -601,6 +603,10 @@ impl Renderer {
                 origin_y: 0.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
+                z_pos: 0.0,
+                offset_z: 0.0,
+                origin_z: 0.0,
+                link_layer_id: None,
                 width: width as f32,
                 height: height as f32,
                 scale_x: 1.0,
@@ -655,8 +661,14 @@ impl Renderer {
             } else {
                 1
             };
+            let z_sort = if l.kind == LayerKind::AffineLayer {
+                scene.layer_sort_z(l.id)
+            } else {
+                0.0
+            };
             self.children_map.entry(p).or_default().push(SceneChild {
                 root_bucket,
+                z_sort,
                 priority: l.priority,
                 kind: ChildKind::Layer,
                 id: l.id,
@@ -666,6 +678,7 @@ impl Renderer {
             let p = resolve_parent(mv.layer_id.or(mv.owner_id));
             self.children_map.entry(p).or_default().push(SceneChild {
                 root_bucket: 1,
+                z_sort: 0.0,
                 priority: mv.priority,
                 kind: ChildKind::Movie,
                 id: mv.id,
@@ -675,6 +688,7 @@ impl Renderer {
             let p = resolve_parent(m.layer_id.or(m.owner_id));
             self.children_map.entry(p).or_default().push(SceneChild {
                 root_bucket: 1,
+                z_sort: 0.0,
                 priority: m.priority,
                 kind: ChildKind::Motion,
                 id: m.id,
@@ -684,6 +698,7 @@ impl Renderer {
             let p = resolve_parent(e.layer_id.or(e.owner_id));
             self.children_map.entry(p).or_default().push(SceneChild {
                 root_bucket: 1,
+                z_sort: 0.0,
                 priority: e.priority,
                 kind: ChildKind::Emote,
                 id: e.id,
@@ -693,14 +708,24 @@ impl Renderer {
             let p = resolve_parent(t.layer_id.or(t.owner_id));
             self.children_map.entry(p).or_default().push(SceneChild {
                 root_bucket: 1,
+                z_sort: 0.0,
                 priority: t.priority,
                 kind: ChildKind::Text,
                 id: t.id,
             });
         }
 
+        // Verified `sub_14005a3e0`: `AffineLayer` siblings sort by descending `z_sort` (larger Z
+        // is further back and drawn earlier), then ascending `priority`/`order`.
         for list in self.children_map.values_mut() {
-            list.sort_unstable_by_key(|c| (c.root_bucket, c.priority, c.kind, c.id));
+            list.sort_unstable_by(|a, b| {
+                a.root_bucket
+                    .cmp(&b.root_bucket)
+                    .then_with(|| b.z_sort.total_cmp(&a.z_sort))
+                    .then_with(|| a.priority.cmp(&b.priority))
+                    .then_with(|| a.kind.cmp(&b.kind))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
 
         // Verified `sub_1404c62f0` / `MVirtualScreenDriver::slot_4` (`0x1404fb4b0`):

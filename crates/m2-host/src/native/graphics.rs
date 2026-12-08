@@ -1554,6 +1554,9 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
                                 "ypos" | "top" => node.y = v,
                                 "offsetx" => node.offset_x = v,
                                 "offsety" => node.offset_y = v,
+                                "zpos" | "depth" => node.z_pos = v,
+                                "offsetz" => node.offset_z = v,
+                                "originz" => node.origin_z = v,
                                 "originx" | "centerx" => node.origin_x = v,
                                 "originy" | "centery" => node.origin_y = v,
                                 "zoomx" => {
@@ -1623,86 +1626,95 @@ fn build_affine_layer_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> C
                 Ok(Value::Null)
             });
     }
+    let sc_zcalc = Rc::clone(&scene);
+    let sc_link = Rc::clone(&scene);
     let sc_zoom = Rc::clone(&scene);
     let sc_c1 = Rc::clone(&scene);
     let sc_c2 = Rc::clone(&scene);
-    al.method("getCalczpos", |_, _| Ok(Value::Float(0.0)))
-        .method("setZoom", move |vm, args| {
-            let zx = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(100.0);
-            let zy = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(zx);
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
-                    let a = h.affine_mut();
-                    a.props.insert("zoomx", zx);
-                    a.props.insert("zoomy", zy);
-                    if let Some(node) = sc_zoom.borrow_mut().layers.get_mut(&h.id) {
-                        node.scale_x = zx / 100.0;
-                        node.scale_y = zy / 100.0;
-                    }
+    al.method("getCalczpos", move |vm, args| {
+        let z = layer_id_of(args.this(vm)).map_or(0.0, |id| sc_zcalc.borrow().layer_calc_zpos(id));
+        Ok(Value::Float(z))
+    })
+    .method("setZoom", move |vm, args| {
+        let zx = args
+            .get(vm, 0)
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(100.0);
+        let zy = args
+            .get(vm, 1)
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(zx);
+        if let Some(i) = args.this(vm).as_instance() {
+            if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+                let a = h.affine_mut();
+                a.props.insert("zoomx", zx);
+                a.props.insert("zoomy", zy);
+                if let Some(node) = sc_zoom.borrow_mut().layers.get_mut(&h.id) {
+                    node.scale_x = zx / 100.0;
+                    node.scale_y = zy / 100.0;
                 }
             }
-            Ok(Value::Null)
-        })
-        .method("getLink", |vm, args| {
-            let l = args
-                .this(vm)
-                .as_instance()
-                .and_then(|i| {
-                    i.borrow()
-                        .userdata_ref::<LayerHandle>()
-                        .and_then(|h| h.affine.as_deref())
-                        .map(|d| d.link.clone())
-                })
-                .unwrap_or(Value::Null);
-            Ok(l)
-        })
-        .method("setLink", |vm, args| {
-            let l = args.get_or_null(vm, 0).clone();
-            if let Some(i) = args.this(vm).as_instance() {
-                if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
-                    h.affine_mut().link = l;
+        }
+        Ok(Value::Null)
+    })
+    .method("getLink", |vm, args| {
+        let l = args
+            .this(vm)
+            .as_instance()
+            .and_then(|i| {
+                i.borrow()
+                    .userdata_ref::<LayerHandle>()
+                    .and_then(|h| h.affine.as_deref())
+                    .map(|d| d.link.clone())
+            })
+            .unwrap_or(Value::Null);
+        Ok(l)
+    })
+    .method("setLink", move |vm, args| {
+        let l = args.get_or_null(vm, 0).clone();
+        let link_id = layer_id_of(&l);
+        if let Some(i) = args.this(vm).as_instance() {
+            if let Some(h) = i.borrow_mut().userdata_mut::<LayerHandle>() {
+                h.affine_mut().link = l;
+                if let Some(node) = sc_link.borrow_mut().layers.get_mut(&h.id) {
+                    node.link_layer_id = link_id;
                 }
             }
-            Ok(Value::Null)
-        })
-        .method("assignLink", |_, _| Ok(Value::Null))
-        .method("assign", |_, _| Ok(Value::Null))
-        .method("calcMatrix", |_, _| Ok(Value::Null))
-        .method("calcImageMatrix", |_, _| Ok(Value::Null))
-        .method("updateAffine", |_, _| Ok(Value::Null))
-        .method("contains", move |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let hit = layer_id_of(args.this(vm))
-                .is_some_and(|id| layer_contains_point(&sc_c1.borrow(), id, x, y));
-            Ok(Value::Bool(hit))
-        })
-        .method("containsShape", move |vm, args| {
-            let x = args
-                .get(vm, 0)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let y = args
-                .get(vm, 1)
-                .and_then(Value::to_numeric_f32)
-                .unwrap_or(0.0);
-            let hit = layer_id_of(args.this(vm))
-                .is_some_and(|id| layer_contains_point(&sc_c2.borrow(), id, x, y));
-            Ok(Value::Bool(hit))
-        })
-        .build()
+        }
+        Ok(Value::Null)
+    })
+    .method("assignLink", |_, _| Ok(Value::Null))
+    .method("assign", |_, _| Ok(Value::Null))
+    .method("calcMatrix", |_, _| Ok(Value::Null))
+    .method("calcImageMatrix", |_, _| Ok(Value::Null))
+    .method("updateAffine", |_, _| Ok(Value::Null))
+    .method("contains", move |vm, args| {
+        let x = args
+            .get(vm, 0)
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(0.0);
+        let y = args
+            .get(vm, 1)
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(0.0);
+        let hit = layer_id_of(args.this(vm))
+            .is_some_and(|id| layer_contains_point(&sc_c1.borrow(), id, x, y));
+        Ok(Value::Bool(hit))
+    })
+    .method("containsShape", move |vm, args| {
+        let x = args
+            .get(vm, 0)
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(0.0);
+        let y = args
+            .get(vm, 1)
+            .and_then(Value::to_numeric_f32)
+            .unwrap_or(0.0);
+        let hit = layer_id_of(args.this(vm))
+            .is_some_and(|id| layer_contains_point(&sc_c2.borrow(), id, x, y));
+        Ok(Value::Bool(hit))
+    })
+    .build()
 }
 
 fn build_layer_view_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
