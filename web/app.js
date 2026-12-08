@@ -1095,11 +1095,27 @@ async function prepareStreamingSession() {
     }
   }
 
+  // Register manifest movies in `httpRanges` so `WebArchiveProvider::exists_raw_file` and
+  // `raw_file_size` report them present to Squirrel (`getLangExistentMovieFile`, e.g.
+  // `movie/sg_titlebg.webm`, `movie/op.webm`, `movie/prologue01_en.webm`). Marked `primed: true`
+  // so boot skips HEAD priming on movies (HTML5 `<video>` streams them directly via HTTP 206).
+  for (const [key, entry] of Object.entries(manifest.movies || {})) {
+    if (!entry || !entry.path) continue;
+    const ver = entry.sha256 || manifest.version || "";
+    const movieNorm = normalizeDataPath(entry.path || key);
+    const movieUrl = buildVersionedUrl(state.packBaseUrl, entry.path, ver);
+    httpRanges.set(movieNorm, {
+      url: movieUrl,
+      size: Number(entry.size || 0),
+      primed: true,
+    });
+  }
+
   // Prime large (>= 256 MiB) remote archives in parallel with zero-body HEAD requests so cold CDN
   // edges record BYPASS and serve 206 Partial Content from the very first Range request.
   const primePromise = Promise.allSettled(
     Array.from(httpRanges.values())
-      .filter((meta) => meta.size >= LARGE_ARCHIVE_PRIME_BYTES)
+      .filter((meta) => !meta.primed && meta.size >= LARGE_ARCHIVE_PRIME_BYTES)
       .map(async (meta) => {
         const resp = await fetch(meta.url, {
           method: "HEAD",
