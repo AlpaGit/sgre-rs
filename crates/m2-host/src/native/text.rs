@@ -7,7 +7,7 @@
 //! rich styling and laid-out [`crate::TextRun`]s into [`SceneGraph::text_nodes`].
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use m2_squirrel::{NativeClassBuilder, SqString, Table, Value, Vm};
 
@@ -27,6 +27,7 @@ struct FontHandle {
 
 struct TextBoxState {
     id: u64,
+    scene: Weak<RefCell<SceneGraph>>,
     kind: &'static str,
     owner_val: Value,
     font_name: String,
@@ -58,10 +59,27 @@ struct TextBoxState {
     height: f32,
 }
 
+impl Drop for TextBoxState {
+    fn drop(&mut self) {
+        if let Some(sc) = self.scene.upgrade()
+            && let Ok(mut sg) = sc.try_borrow_mut()
+        {
+            sg.text_nodes.remove(&self.id);
+            sg.stop_tweens(self.id);
+        }
+    }
+}
+
 impl TextBoxState {
-    fn new(id: u64, kind: &'static str, owner_val: Value) -> Self {
+    fn new(
+        id: u64,
+        scene: Weak<RefCell<SceneGraph>>,
+        kind: &'static str,
+        owner_val: Value,
+    ) -> Self {
         Self {
             id,
+            scene,
             kind,
             owner_val,
             font_name: String::from("font/textfont24.psb"),
@@ -390,7 +408,12 @@ fn build_console_class(
                 let mut sg = sc.borrow_mut();
                 let id = sg.alloc_id();
                 let mut node = TextNode::new(id, kind, owner_id);
-                let mut tb = TextBoxState::new(id, kind, owner_arg.unwrap_or(Value::Null));
+                let mut tb = TextBoxState::new(
+                    id,
+                    Rc::downgrade(&sc),
+                    kind,
+                    owner_arg.unwrap_or(Value::Null),
+                );
                 if let Some((fname, fsize)) = font_info {
                     tb.font_name = fname.clone();
                     tb.font_size = fsize;
@@ -1269,6 +1292,7 @@ fn build_text_render_class(
                 if let Some(inst) = args.this(vm).as_instance().cloned() {
                     inst.borrow_mut().set_userdata(TextBoxState::new(
                         id,
+                        Rc::downgrade(&sc),
                         "TextRender",
                         owner_arg.unwrap_or(Value::Null),
                     ));

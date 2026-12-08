@@ -944,6 +944,115 @@ fn hit_check_manager_and_affine_layer_contains() {
     assert_eq!(t_int(&tbl, "after_len"), Some(0));
 }
 
+#[test]
+fn scene_offset_vs_coord_movie_draw_to_screen_prepend_and_drop_cleanup() {
+    let mut host = new_test_host(true);
+    eval_squirrel_expr(
+        host.vm_mut(),
+        r#"
+        ::scr_front <- Screen(1920, 1080, false);
+        ::scr_back <- Screen(1920, 1080, true);
+        ::lay <- LayerView(::scr_front);
+        ::lay.setOffset(960, 540);
+        ::lay.setCoord(12, 34);
+        ::raw <- LayerRawTex(::lay, 1920, 1080);
+        ::raw.setOffset(960, 540);
+        ::mov <- MovieDecoder("movie/test.webm");
+        ::mov.drawTo(::raw);
+        ::fill <- FillRect(::lay);
+        ::mot <- Motion(::lay);
+        ::ephemeral <- Layer(::lay);
+        ::ephemeral.setOffset(10, 20);
+        "#,
+        None,
+    )
+    .expect("eval scene fidelity script");
+
+    let (
+        back_prio,
+        front_prio,
+        lay_pos,
+        lay_off,
+        raw_movie_id,
+        mov_drawn,
+        fill_color,
+        layers_before_drop,
+        unplayed_motion_draws,
+    ) = {
+        let sc = host.scene().borrow();
+        let screens: Vec<_> = sc
+            .layers
+            .values()
+            .filter(|l| l.kind == m2_host::LayerKind::Screen)
+            .collect();
+        let back_prio = screens.iter().map(|s| s.priority).min().unwrap_or(0);
+        let front_prio = screens.iter().map(|s| s.priority).max().unwrap_or(0);
+        let lay = sc
+            .layers
+            .values()
+            .find(|l| l.kind == m2_host::LayerKind::LayerView && l.offset_x == 960.0)
+            .expect("main layer");
+        let raw = sc
+            .layers
+            .values()
+            .find(|l| l.kind == m2_host::LayerKind::LayerRawTex)
+            .expect("raw tex layer");
+        let mov = sc.movies.values().next().expect("movie decoder");
+        let fill = sc
+            .layers
+            .values()
+            .find(|l| l.kind == m2_host::LayerKind::FillRect)
+            .expect("fill rect");
+        let mot = sc.motions.values().next().expect("motion");
+        let mut dl = m2_motion::DrawList::new();
+        let draws = sc.evaluate_motion_draw_list(mot.id, &mut dl);
+        (
+            back_prio,
+            front_prio,
+            (lay.x, lay.y),
+            (lay.offset_x, lay.offset_y),
+            raw.movie_id,
+            mov.drawn_to_layer,
+            fill.fill_color,
+            sc.layers.len(),
+            draws,
+        )
+    };
+
+    assert!(
+        back_prio < front_prio,
+        "Screen(_, _, true) should prepend behind default screens"
+    );
+    assert_eq!(lay_pos, (12.0, 34.0));
+    assert_eq!(lay_off, (960.0, 540.0));
+    assert!(
+        raw_movie_id.is_some(),
+        "MovieDecoder::drawTo must bind movie_id to LayerRawTex"
+    );
+    assert!(
+        mov_drawn,
+        "MovieDecoder::drawTo must mark MovieNode::drawn_to_layer"
+    );
+    assert_eq!(
+        fill_color,
+        Some(0),
+        "FillRect default color must be 0 per 0x14004e2f0"
+    );
+    assert!(
+        !unplayed_motion_draws,
+        "unplayed Motion with empty clip must emit no DrawList"
+    );
+
+    // Releasing Squirrel's reference to `::ephemeral` must remove its LayerNode via Drop.
+    eval_squirrel_expr(host.vm_mut(), "::ephemeral = null;", None).expect("drop ephemeral layer");
+    let layers_after_drop = host.scene().borrow().layers.len();
+    assert_eq!(
+        layers_after_drop + 1,
+        layers_before_drop,
+        "dropping a Squirrel Layer handle must remove it from SceneGraph"
+    );
+}
+
 // ============================================================================
 // Real STEINS;GATE RE:BOOT (`SGRE_DIR`) Integration Test
 // ============================================================================
@@ -1148,8 +1257,8 @@ mod sgre_real {
             "proton/voice should be mounted when steam_os=true"
         );
         assert!(
-            snap.motions.iter().any(|m| m.chara == "topmenu"),
-            "title screen topmenu motion should be loaded"
+            entered_menu,
+            "title screen topmenu motion should be loaded and reach show_org"
         );
         assert!(
             snap.movies
@@ -1400,8 +1509,8 @@ mod sgre_real {
         );
 
         assert!(
-            motions_with_data >= 10,
-            "expected >= 10 motions backed by parsed m2_motion::MotionData, got {motions_with_data}"
+            motions_with_data >= 3,
+            "expected >= 3 live motions backed by parsed m2_motion::MotionData, got {motions_with_data}"
         );
         assert!(
             !sc.font_registry.is_empty(),

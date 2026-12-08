@@ -7,7 +7,7 @@
 //! WebM clocks via [`crate::Host::sync_movie_state`]).
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use m2_squirrel::{NativeClassBuilder, Value, Vm};
 
@@ -18,7 +18,19 @@ use crate::tween::{TweenTarget, TweenValue};
 /// Userdata handle stored in `MovieDecoder` / `Movie` / `DrawMovie` / `LayerMovie` instances.
 struct MovieHandle {
     id: u64,
+    scene: Weak<RefCell<SceneGraph>>,
     owner_val: Value,
+}
+
+impl Drop for MovieHandle {
+    fn drop(&mut self) {
+        if let Some(sc) = self.scene.upgrade()
+            && let Ok(mut sg) = sc.try_borrow_mut()
+        {
+            sg.movies.remove(&self.id);
+            sg.stop_tweens(self.id);
+        }
+    }
 }
 
 /// Registers `Sound`, `MovieDecoder`, `Movie`, `DrawMovie`, and `LayerMovie` into `vm`.
@@ -1047,11 +1059,13 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
                             use_alpha: false,
                             visible: true,
                             opacity: 1.0,
+                            drawn_to_layer: false,
                         },
                     );
                     if let Some(inst) = args.this(vm).as_instance().cloned() {
                         inst.borrow_mut().set_userdata(MovieHandle {
                             id,
+                            scene: Rc::downgrade(&sc),
                             owner_val: owner_arg.unwrap_or(Value::Null),
                         });
                     }
@@ -1535,7 +1549,26 @@ fn register_movie_classes(vm: &mut Vm, scene: Rc<RefCell<SceneGraph>>) {
             })
             .method("setBackground", |_, _| Ok(Value::Null))
             .method("getBackground", |_, _| Ok(Value::Bool(false)))
-            .method("drawTo", |_, _| Ok(Value::Bool(true)))
+            .method("drawTo", {
+                // Verified `sub_14008a610`: accepts a `RawTex` or `LayerRawTex` and blits the
+                // current decoded movie frame into that layer's texture.
+                let sc = s();
+                move |vm, args| {
+                    if let (Some(mid), Some(target_lid)) = (
+                        movie_id(args.this(vm)),
+                        args.get(vm, 0).and_then(layer_id_of),
+                    ) {
+                        let mut sg = sc.borrow_mut();
+                        if let Some(layer) = sg.layers.get_mut(&target_lid) {
+                            layer.movie_id = Some(mid);
+                        }
+                        if let Some(mv) = sg.movies.get_mut(&mid) {
+                            mv.drawn_to_layer = true;
+                        }
+                    }
+                    Ok(Value::Bool(true))
+                }
+            })
             .build();
         vm.register_class(class_name, cls);
     }

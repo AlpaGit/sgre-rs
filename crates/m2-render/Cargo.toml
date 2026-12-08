@@ -1,0 +1,23 @@
+[package]
+name = "m2-render"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Portable pure-Rust wgpu 2D compositor and E-mote/text/video renderer for M2LIB visual novels (PC, WASM, Android)"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+m2-archive = { path = "../m2-archive" }
+m2-host = { path = "../m2-host" }
+m2-media = { path = "../m2-media" }
+m2-motion = { path = "../m2-motion" }
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = "24"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "24", features = ["webgl"] }

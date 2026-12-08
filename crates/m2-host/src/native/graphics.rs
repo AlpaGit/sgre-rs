@@ -7,7 +7,7 @@
 //! All layer/drawable instances register into the shared headless [`SceneGraph`].
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use m2_archive::PsbRef;
@@ -29,9 +29,10 @@ pub struct AffineState {
 }
 
 /// Userdata stored in every `LayerBase`-derived or drawable Squirrel instance.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LayerHandle {
     pub id: u64,
+    scene: Weak<RefCell<SceneGraph>>,
     pub owner_val: Value,
     pub width: f32,
     pub height: f32,
@@ -57,10 +58,24 @@ pub struct LayerHandle {
     pub affine: Option<Box<AffineState>>,
 }
 
+impl Drop for LayerHandle {
+    fn drop(&mut self) {
+        if let Some(sc) = self.scene.upgrade()
+            && let Ok(mut sg) = sc.try_borrow_mut()
+        {
+            sg.layers.remove(&self.id);
+            sg.layer_motion_resources.remove(&self.id);
+            sg.layer_motion_data.remove(&self.id);
+            sg.stop_tweens(self.id);
+        }
+    }
+}
+
 impl LayerHandle {
-    fn new(id: u64, width: f32, height: f32) -> Self {
+    fn new(id: u64, scene: Weak<RefCell<SceneGraph>>, width: f32, height: f32) -> Self {
         Self {
             id,
+            scene,
             owner_val: Value::Null,
             width,
             height,
@@ -525,7 +540,7 @@ fn init_layer_instance(
     let id = sg.create_layer(kind, owner_id);
     drop(sg);
     if let Some(inst) = args.this(vm).as_instance().cloned() {
-        let mut hdl = LayerHandle::new(id, w, h);
+        let mut hdl = LayerHandle::new(id, Rc::downgrade(scene), w, h);
         if let Some(o) = owner_arg {
             hdl.owner_val = o;
         }
@@ -685,8 +700,6 @@ fn build_layer_base_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                     h.offset_y = y;
                     n.offset_x = x;
                     n.offset_y = y;
-                    n.x = x;
-                    n.y = y;
                 });
                 Ok(Value::Null)
             }
@@ -1704,13 +1717,9 @@ fn build_layer_view_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Cla
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
                     n.y = y;
-                    n.offset_x = x;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -1722,10 +1731,8 @@ fn build_layer_view_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Cla
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
-                    n.offset_x = x;
                 });
                 Ok(Value::Null)
             }
@@ -1748,10 +1755,8 @@ fn build_layer_view_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Cla
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.y = y;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -1916,14 +1921,22 @@ fn build_screen_class(scene: Rc<RefCell<SceneGraph>>) -> ClassRef {
                 .get(vm, 1)
                 .and_then(Value::to_numeric_f32)
                 .unwrap_or(sg.height as f32);
+            let prepend = args.bool(vm, 2);
             let id = sg.create_layer(LayerKind::Screen, None);
             if let Some(node) = sg.layers.get_mut(&id) {
                 node.width = w;
                 node.height = h;
+                // Verified `sub_14023b710` (`Screen(w, h, front)`): truthy 3rd arg calls
+                // `sub_1404c0e10` to insert the screen at the head of the root task list (behind
+                // existing root screens/layers).
+                if prepend {
+                    node.priority = -1000;
+                }
             }
             drop(sg);
             if let Some(inst) = args.this(vm).as_instance().cloned() {
-                inst.borrow_mut().set_userdata(LayerHandle::new(id, w, h));
+                inst.borrow_mut()
+                    .set_userdata(LayerHandle::new(id, Rc::downgrade(&sc_ctor), w, h));
             }
             Ok(Value::Null)
         })
@@ -1990,7 +2003,8 @@ fn build_screen_projection_class(layer_base: ClassRef, scene: Rc<RefCell<SceneGr
             let id = sg.create_layer(LayerKind::Screen, None);
             drop(sg);
             if let Some(inst) = args.this(vm).as_instance().cloned() {
-                inst.borrow_mut().set_userdata(LayerHandle::new(id, w, h));
+                inst.borrow_mut()
+                    .set_userdata(LayerHandle::new(id, Rc::downgrade(&sc), w, h));
             }
             Ok(Value::Null)
         })
@@ -2030,6 +2044,11 @@ struct ImageMeta {
 }
 
 fn extract_psb_image_dims(bytes: &[u8]) -> Option<(i32, i32)> {
+    if let Ok(set) = m2_media::image::PsbImageSet::parse_bytes(bytes) {
+        if let Some(img) = set.images().first() {
+            return Some((img.width as i32, img.height as i32));
+        }
+    }
     let psb = PsbRef::parse(bytes).ok()?;
     let root = psb.root_object().ok()?;
     let w = root.get("width").ok().flatten().and_then(|v| v.as_i64())?;
@@ -2310,13 +2329,9 @@ fn build_layer_picture_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
                     n.y = y;
-                    n.offset_x = x;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -2328,10 +2343,8 @@ fn build_layer_picture_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
-                    n.offset_x = x;
                 });
                 Ok(Value::Null)
             }
@@ -2354,10 +2367,8 @@ fn build_layer_picture_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.y = y;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -2907,13 +2918,9 @@ fn build_layer_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
                     n.y = y;
-                    n.offset_x = x;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -2925,10 +2932,8 @@ fn build_layer_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
-                    n.offset_x = x;
                 });
                 Ok(Value::Null)
             }
@@ -2951,10 +2956,8 @@ fn build_layer_raw_tex_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.y = y;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -3023,13 +3026,9 @@ fn build_fill_rect_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Clas
                     .get(vm, 1)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
                     n.y = y;
-                    n.offset_x = x;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -3041,10 +3040,8 @@ fn build_fill_rect_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Clas
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_x = x;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.x = x;
-                    n.offset_x = x;
                 });
                 Ok(Value::Null)
             }
@@ -3067,10 +3064,8 @@ fn build_fill_rect_class(base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> Clas
                     .get(vm, 0)
                     .and_then(Value::to_numeric_f32)
                     .unwrap_or(0.0);
-                with_layer_mut(vm, args.this(vm), &sc, |h, n| {
-                    h.offset_y = y;
+                with_layer_mut(vm, args.this(vm), &sc, |_, n| {
                     n.y = y;
-                    n.offset_y = y;
                 });
                 Ok(Value::Null)
             }
@@ -3304,7 +3299,8 @@ fn build_capture_class(layer_base: ClassRef, scene: Rc<RefCell<SceneGraph>>) -> 
             let id = sg.create_layer(LayerKind::Captured, None);
             drop(sg);
             if let Some(inst) = args.this(vm).as_instance().cloned() {
-                inst.borrow_mut().set_userdata(LayerHandle::new(id, w, h));
+                inst.borrow_mut()
+                    .set_userdata(LayerHandle::new(id, Rc::downgrade(&sc), w, h));
             }
             Ok(Value::Null)
         })

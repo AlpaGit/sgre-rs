@@ -274,16 +274,12 @@ pub fn apply_tween_value(
             if let Some(node) = layers.get_mut(id) {
                 node.offset_x = x;
                 node.offset_y = y;
-                node.x = x;
-                node.y = y;
             }
         }
         (TweenTarget::LayerCoord(id), TweenValue::F2([x, y])) => {
             if let Some(node) = layers.get_mut(id) {
                 node.x = x;
                 node.y = y;
-                node.offset_x = x;
-                node.offset_y = y;
             }
         }
         (TweenTarget::LayerCenter(id), TweenValue::F2([cx, cy])) => {

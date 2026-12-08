@@ -631,6 +631,21 @@ pub struct VariableTrack {
     pub keyframes: RangeU32,
 }
 
+/// One dynamic layer-order keyframe on a [`MotionDef`] (`motion.priority`, verified at
+/// `sgre_steam.exe` `0x14051cfb0` and `0x14050b910`).
+///
+/// Each entry stores a front-to-back permutation of local layer indices (`0..motion.layers.len`).
+/// At draw time (`sub_14050bf90`), M2LIB iterates this list in **reverse** (back-to-front).
+///
+/// `Copy` because it is a timestamp and a compact range.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct PriorityKeyframe {
+    /// Timestamp in 60 Hz frame units.
+    pub time: f32,
+    /// Slice into [`MotionData::priority_indices`].
+    pub order: RangeU32,
+}
+
 /// One named animation timeline under a [`CharaDef`].
 #[derive(Debug)]
 pub struct MotionDef {
@@ -650,6 +665,8 @@ pub struct MotionDef {
     pub parameters: RangeU32,
     /// Range of [`VariableTrack`] entries in [`MotionData::variable_tracks`].
     pub variable_tracks: RangeU32,
+    /// Range of [`PriorityKeyframe`] entries in [`MotionData::priority_keyframes`] (`motion.priority`).
+    pub priority: RangeU32,
 }
 
 /// One named character / UI object group inside PSB `object`.
@@ -1362,6 +1379,10 @@ pub struct MotionData {
     pub variable_tracks: Vec<VariableTrack>,
     /// Flat pool of all variable track keyframes.
     pub variable_keyframes: Vec<VariableKeyframe>,
+    /// Flat pool of all dynamic layer-priority keyframes (`motion.priority`, `0x14051cfb0`).
+    pub priority_keyframes: Vec<PriorityKeyframe>,
+    /// Flat pool of layer index permutations referenced by [`Self::priority_keyframes`].
+    pub priority_indices: Vec<u32>,
     // Lookup map built once at load time for O(1) `find_chara(name)` without linear scans.
     pub(crate) chara_index: HashMap<String, u32>,
 }
@@ -1416,6 +1437,28 @@ impl MotionData {
     #[inline]
     pub fn layer_keyframes(&self, layer: &LayerDef) -> &[Keyframe] {
         &self.keyframes[layer.keyframes.as_range()]
+    }
+
+    /// Returns the active front-to-back layer index permutation for `motion_idx` at `time`
+    /// (`motion.priority`, `sgre_steam.exe` `0x14050b910`), or `None` to use `[0..layers.len]`.
+    #[inline]
+    pub fn motion_priority_order(&self, motion_idx: u32, time: f32) -> Option<&[u32]> {
+        let mdef = self.motions.get(motion_idx as usize)?;
+        let kfs = &self.priority_keyframes[mdef.priority.as_range()];
+        if kfs.is_empty() {
+            return None;
+        }
+        // Pick the latest keyframe with `kf.time <= time` (`sub_14050b910`).
+        let mut chosen = kfs[0];
+        for &kf in kfs {
+            if kf.time <= time {
+                chosen = kf;
+            } else {
+                break;
+            }
+        }
+        let slice = &self.priority_indices[chosen.order.as_range()];
+        if slice.is_empty() { None } else { Some(slice) }
     }
 
     /// Evaluates easing curve `curve_idx` at `t in [0.0, 1.0]` using M2LIB's exact natural cubic

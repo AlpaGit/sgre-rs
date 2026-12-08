@@ -293,6 +293,54 @@ enum EvalMode {
     AnchorsOnly,
 }
 
+/// Scratch entry recording per-layer sampled draw data between Pass 1 (forward transform
+/// evaluation) and Pass 2 (reverse priority draw emission, `sgre_steam.exe` `sub_14050bf90`).
+///
+/// `Copy` because all fields are compact primitives reused inside `MotionPlayer::draw_scratch`.
+#[derive(Debug, Copy, Clone)]
+struct EvalDrawSlot {
+    active: bool,
+    layer_time: f32,
+    sample: SampledFrame,
+    mask_op: MaskOp,
+    /// Relative index of the nearest ancestor `LayerType::StencilComposite` in this motion, if any.
+    stencil_parent: Option<u16>,
+    ffd_count: u8,
+    ffd_indices: [u16; MAX_FFD_STACK],
+}
+
+impl Default for EvalDrawSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            layer_time: 0.0,
+            sample: SampledFrame {
+                icon_idx: None,
+                nested_motion_idx: None,
+                nested_time_offset: 0.0,
+                keyframe_start_time: 0.0,
+                origin: [0.0, 0.0],
+                coord: [0.0, 0.0, 0.0],
+                flip: [false, false],
+                angle_deg: 0.0,
+                zoom: [1.0, 1.0],
+                slant: [0.0, 0.0],
+                opacity: 255.0,
+                colors: [0x8080_80ff; 4],
+                uniform_color: true,
+                color_weight: 0x8080_80ff,
+                blend: BlendMode::Normal,
+                raw_bm: 0x10,
+                bezier_patch: None,
+            },
+            mask_op: MaskOp::None,
+            stencil_parent: None,
+            ffd_count: 0,
+            ffd_indices: [0; MAX_FFD_STACK],
+        }
+    }
+}
+
 /// Runtime player and evaluator for a parsed [`MotionData`] document (both standard 2D motions
 /// and E-mote 3.03 rigs).
 ///
@@ -322,6 +370,8 @@ pub struct MotionPlayer<'a> {
     layer_label_index: HashMap<&'a str, usize>,
     // Reusable scratch buffer holding evaluated layer states across the root & nested motions.
     eval_pool: Vec<EvalLayerState>,
+    // Reusable scratch buffer holding per-layer draw descriptors for Pass 2 reverse emission.
+    draw_scratch: Vec<EvalDrawSlot>,
     // Number of root-motion layers evaluated in the last `evaluate()` call (`eval_pool[..root_eval_len]`).
     root_eval_len: usize,
     // Reusable scratch pool of active world-space FFD lattices for the current frame.
@@ -362,6 +412,7 @@ impl<'a> MotionPlayer<'a> {
             overrides: Vec::new(),
             layer_label_index: HashMap::new(),
             eval_pool: Vec::new(),
+            draw_scratch: Vec::new(),
             root_eval_len: 0,
             ffd_pool: Vec::new(),
         };
@@ -934,6 +985,7 @@ impl<'a> MotionPlayer<'a> {
         };
 
         self.eval_pool.clear();
+        self.draw_scratch.clear();
         self.ffd_pool.clear();
 
         let mut root_ctx = ParentContext::root(self.root_scale, self.root_mirror);
@@ -953,6 +1005,7 @@ impl<'a> MotionPlayer<'a> {
             EvalMode::FullDraw,
             Some(draw_list),
         );
+        draw_list.sort_by_z_back_to_front();
     }
 
     /// Evaluates layer transforms and bounds without emitting vertices into a [`DrawList`].
@@ -962,6 +1015,7 @@ impl<'a> MotionPlayer<'a> {
             return;
         };
         self.eval_pool.clear();
+        self.draw_scratch.clear();
         self.ffd_pool.clear();
         let mut root_ctx = ParentContext::root(self.root_scale, self.root_mirror);
         root_ctx.pos[0] = self.root_offset[0];
@@ -986,6 +1040,7 @@ impl<'a> MotionPlayer<'a> {
             return;
         };
         self.eval_pool.clear();
+        self.draw_scratch.clear();
         self.ffd_pool.clear();
         let mut root_ctx = ParentContext::root(self.root_scale, self.root_mirror);
         root_ctx.pos[0] = self.root_offset[0];
@@ -1082,6 +1137,9 @@ impl<'a> MotionPlayer<'a> {
         let eval_base = self.eval_pool.len();
         self.eval_pool
             .resize(eval_base + layer_count, EvalLayerState::default());
+        let draw_base = self.draw_scratch.len();
+        self.draw_scratch
+            .resize(draw_base + layer_count, EvalDrawSlot::default());
 
         let mut i = 0usize;
         while i < layer_count {
@@ -1126,7 +1184,84 @@ impl<'a> MotionPlayer<'a> {
             };
 
             let kfs = self.data.layer_keyframes(layer);
-            let Some(sample) = sample_layer_keyframes(self.data, layer, kfs, layer_time) else {
+            let Some(sample) = sample_layer_keyframes(
+                self.data,
+                layer,
+                kfs,
+                layer_time,
+                if layer.parameterize.is_none() {
+                    mdef.last_time
+                } else {
+                    0.0
+                },
+            ) else {
+                // When a `LayerType::StencilComposite` mask layer transitions to an `Empty`
+                // keyframe (e.g. `MSGWIN/show` `[00] ベースグラデ` at `t=60..88` after wipe-in),
+                // masking ends and its still-active children (`[01] ウィンドウ`) continue drawing
+                // unmasked with the parent transform.
+                if layer.layer_type == LayerType::StencilComposite {
+                    let (
+                        p_mat,
+                        p_pos,
+                        p_opa,
+                        p_tint,
+                        p_cmul,
+                        p_cadd,
+                        p_clip,
+                        p_flip,
+                        p_angle,
+                        p_zoom,
+                        p_slant,
+                    ) = if let Some(ps) = parent_state {
+                        (
+                            ps.mat,
+                            ps.pos,
+                            ps.opacity,
+                            ps.color_tint,
+                            ps.color_mul,
+                            ps.color_add,
+                            ps.clip_rect,
+                            ps.flip,
+                            ps.angle_deg,
+                            ps.zoom,
+                            ps.slant,
+                        )
+                    } else {
+                        (
+                            parent_ctx.mat,
+                            parent_ctx.pos,
+                            parent_ctx.opacity,
+                            parent_ctx.color_tint,
+                            parent_ctx.color_mul,
+                            parent_ctx.color_add,
+                            parent_ctx.clip_rect,
+                            [false, false],
+                            0.0,
+                            [1.0, 1.0],
+                            [0.0, 0.0],
+                        )
+                    };
+                    self.eval_pool[eval_base + i] = EvalLayerState {
+                        active: true,
+                        visible: false,
+                        branch_visible: true,
+                        flip: p_flip,
+                        angle_deg: p_angle,
+                        zoom: p_zoom,
+                        slant: p_slant,
+                        mat: p_mat,
+                        pos: p_pos,
+                        opacity: p_opa,
+                        color_tint: p_tint,
+                        color_add: p_cadd,
+                        color_mul: p_cmul,
+                        clip_rect: p_clip,
+                        child_ffd_idx: None,
+                        bounds: None,
+                    };
+                    i += 1;
+                    continue;
+                }
                 // Empty keyframe span hides this layer and its subtree.
                 i = (layer.subtree_end_rel as usize).max(i + 1);
                 continue;
@@ -1466,41 +1601,6 @@ impl<'a> MotionPlayer<'a> {
             let tint_alpha_zero = (world_tint & 0xff) == 0;
             let self_visible = ov.visible && world_opa > 0.0 && !tint_alpha_zero;
 
-            // Emit drawable geometry for `LayerType::Obj` and `LayerType::StencilComposite`.
-            if mode != EvalMode::AnchorsOnly
-                && self_visible
-                && matches!(
-                    layer.layer_type,
-                    LayerType::Obj | LayerType::StencilComposite
-                )
-                && let Some(icon_idx) = sample.icon_idx
-                && let Some(icon) = self.data.icons.get(icon_idx as usize)
-                && let Some(atlas) = self.data.atlases.get(icon.atlas_index as usize)
-                && atlas.width > 0
-                && atlas.height > 0
-            {
-                let bounds = emit_icon_geometry(
-                    self.data,
-                    icon,
-                    atlas.width,
-                    atlas.height,
-                    layer,
-                    &sample,
-                    world_mat,
-                    world_pos,
-                    world_opa,
-                    world_tint,
-                    world_cmul,
-                    world_cadd,
-                    layer_mask_op,
-                    active_clip,
-                    &self.ffd_pool,
-                    &ffd_indices[..ffd_count],
-                    draw_list.as_deref_mut(),
-                );
-                computed_bounds = bounds;
-            }
-
             // Store evaluated state for children and queries (`MotionLayerGetter`, `get_marker_position`, `get_layer_bounds`).
             self.eval_pool[eval_base + i] = EvalLayerState {
                 active: true,
@@ -1521,51 +1621,268 @@ impl<'a> MotionPlayer<'a> {
                 bounds: computed_bounds,
             };
 
-            // Recurse into nested `LayerType::Motion` child motion (`sub_140522e50`).
-            if self_visible
-                && layer.layer_type == LayerType::Motion
-                && let Some(child_motion_idx) = sample.nested_motion_idx
-            {
-                let child_mdef = &self.data.motions[child_motion_idx as usize];
-                let raw_child_time =
-                    (layer_time - sample.keyframe_start_time) + sample.nested_time_offset;
-                let wrapped_child_time = wrap_child_motion_time(child_mdef, raw_child_time);
-                let child_time = self.effective_motion_time(child_motion_idx, wrapped_child_time);
-
-                let child_ctx = ParentContext {
-                    mat: world_mat,
-                    pos: world_pos,
-                    opacity: world_opa,
-                    color_tint: world_tint,
-                    color_mul: world_cmul,
-                    color_add: world_cadd,
-                    clip_rect: active_clip,
-                    mask_mode: layer_mask_op,
-                    ffd_count,
-                    ffd_indices,
-                };
-                self.eval_motion_recursive(
-                    child_motion_idx,
-                    child_time,
-                    child_ctx,
-                    false,
-                    depth + 1,
-                    mode,
-                    draw_list.as_deref_mut(),
-                );
+            // Find nearest active ancestor `LayerType::StencilComposite` in this motion (`sub_14050bf90` `field_3f0`).
+            // An inactive (`Empty`) `StencilComposite` acts as an unmasked passthrough container.
+            let mut stencil_parent: Option<u16> = None;
+            let mut sp_cur = layer.parent_rel;
+            while sp_cur >= 0 {
+                let sp_idx = sp_cur as usize;
+                if layers[sp_idx].layer_type == LayerType::StencilComposite {
+                    if self.draw_scratch[draw_base + sp_idx].active {
+                        stencil_parent = u16::try_from(sp_idx).ok();
+                    }
+                    break;
+                }
+                sp_cur = layers[sp_idx].parent_rel;
             }
 
-            // Emit matching `PopMask` if this layer opened a stencil mask write with no children
-            // or after a nested motion used a mask scope.
+            // Stage per-layer draw/recursion data for Pass 2 back-to-front emission (`sub_14050bf90`).
             if self_visible
-                && layer.stencil_type == StencilType::UseMask
-                && layer.layer_type == LayerType::Motion
-                && let Some(dl) = draw_list.as_deref_mut()
+                && matches!(
+                    layer.layer_type,
+                    LayerType::Obj | LayerType::StencilComposite | LayerType::Motion
+                )
             {
-                dl.push_mask_op(MaskOp::PopMask);
+                self.draw_scratch[draw_base + i] = EvalDrawSlot {
+                    active: true,
+                    layer_time,
+                    sample,
+                    mask_op: layer_mask_op,
+                    stencil_parent,
+                    ffd_count: ffd_count as u8,
+                    ffd_indices,
+                };
             }
 
             i += 1;
+        }
+
+        // Pass 2 (`sgre_steam.exe` `sub_14050bf90` @ `0x14050bf90` / `sub_14050c680`):
+        // Iterates `motion.priority` in REVERSE (`(len - 1)..=0`), matching `field_220[v5 - v7 - 1]`
+        // in `sub_14050bf90`. For equal Z, this preserves exact M2LIB traversal order (parents
+        // before children when `priority = [N-1..0]`); final cross-subtree depth ordering is then
+        // resolved by `DrawList::sort_by_z_back_to_front` using `world_pos[2]` (`field_28`).
+        let priority_order = self.data.motion_priority_order(motion_idx, motion_time);
+        let order_len = priority_order.map_or(layer_count, <[u32]>::len);
+
+        let resolve_order_idx = |pos: usize| -> Option<usize> {
+            let rev = order_len - 1 - pos;
+            match priority_order {
+                Some(ord) => {
+                    let idx = ord[rev] as usize;
+                    (idx < layer_count).then_some(idx)
+                }
+                None => Some(rev),
+            }
+        };
+
+        for pos in 0..order_len {
+            let Some(i) = resolve_order_idx(pos) else {
+                continue;
+            };
+            let slot = self.draw_scratch[draw_base + i];
+            if !slot.active || slot.stencil_parent.is_some() {
+                continue;
+            }
+            let st = self.eval_pool[eval_base + i];
+            if !st.active || !st.visible {
+                continue;
+            }
+            let layer = &layers[i];
+
+            if layer.layer_type == LayerType::StencilComposite {
+                if layer.stencil_type == StencilType::WriteMask {
+                    // Emit stencil mask writer first (`PushMask`), then all active children
+                    // clipped to it (`UseMask`), then `PopMask`. If the mask itself has no icon
+                    // at this frame, nothing can pass the stencil test so its children are skipped.
+                    let wrote_mask = if mode != EvalMode::AnchorsOnly
+                        && let Some(icon_idx) = slot.sample.icon_idx
+                        && let Some(icon) = self.data.icons.get(icon_idx as usize)
+                        && let Some(atlas) = self.data.atlases.get(icon.atlas_index as usize)
+                        && atlas.width > 0
+                        && atlas.height > 0
+                    {
+                        let bounds = emit_icon_geometry(
+                            self.data,
+                            icon,
+                            atlas.width,
+                            atlas.height,
+                            layer,
+                            &slot.sample,
+                            st.mat,
+                            st.pos,
+                            st.opacity,
+                            st.color_tint,
+                            st.color_mul,
+                            st.color_add,
+                            MaskOp::PushMask,
+                            st.clip_rect,
+                            &self.ffd_pool,
+                            &slot.ffd_indices[..slot.ffd_count as usize],
+                            draw_list.as_deref_mut(),
+                        );
+                        self.eval_pool[eval_base + i].bounds = bounds;
+                        true
+                    } else {
+                        false
+                    };
+                    if wrote_mask {
+                        let parent_u16 = i as u16;
+                        for cpos in 0..order_len {
+                            let Some(ci) = resolve_order_idx(cpos) else {
+                                continue;
+                            };
+                            let cslot = self.draw_scratch[draw_base + ci];
+                            if !cslot.active || cslot.stencil_parent != Some(parent_u16) {
+                                continue;
+                            }
+                            self.emit_single_layer_draw(
+                                layers,
+                                eval_base,
+                                ci,
+                                cslot,
+                                MaskOp::UseMask,
+                                depth,
+                                mode,
+                                draw_list.as_deref_mut(),
+                            );
+                        }
+                        if let Some(dl) = draw_list.as_deref_mut() {
+                            dl.push_mask_op(MaskOp::PopMask);
+                        }
+                    }
+                } else {
+                    // Non-WriteMask `StencilComposite` container (e.g. E-mote `stencil` wrapper):
+                    // emit active descendants in back-to-front order without emitting a mask quad.
+                    let parent_u16 = i as u16;
+                    for cpos in 0..order_len {
+                        let Some(ci) = resolve_order_idx(cpos) else {
+                            continue;
+                        };
+                        let cslot = self.draw_scratch[draw_base + ci];
+                        if !cslot.active || cslot.stencil_parent != Some(parent_u16) {
+                            continue;
+                        }
+                        self.emit_single_layer_draw(
+                            layers,
+                            eval_base,
+                            ci,
+                            cslot,
+                            cslot.mask_op,
+                            depth,
+                            mode,
+                            draw_list.as_deref_mut(),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            self.emit_single_layer_draw(
+                layers,
+                eval_base,
+                i,
+                slot,
+                slot.mask_op,
+                depth,
+                mode,
+                draw_list.as_deref_mut(),
+            );
+        }
+
+        // Release nested scratch slices back to the caller while preserving root `eval_pool`
+        // entries for `MotionLayerGetter` / `get_layer_bounds` / `get_marker_position`.
+        self.draw_scratch.truncate(draw_base);
+        if !is_root {
+            self.eval_pool.truncate(eval_base);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_single_layer_draw(
+        &mut self,
+        layers: &[LayerDef],
+        eval_base: usize,
+        i: usize,
+        slot: EvalDrawSlot,
+        effective_mask_op: MaskOp,
+        depth: usize,
+        mode: EvalMode,
+        mut draw_list: Option<&mut DrawList>,
+    ) {
+        let st = self.eval_pool[eval_base + i];
+        if !st.active || !st.visible {
+            return;
+        }
+        let layer = &layers[i];
+
+        if mode != EvalMode::AnchorsOnly
+            && layer.layer_type == LayerType::Obj
+            && let Some(icon_idx) = slot.sample.icon_idx
+            && let Some(icon) = self.data.icons.get(icon_idx as usize)
+            && let Some(atlas) = self.data.atlases.get(icon.atlas_index as usize)
+            && atlas.width > 0
+            && atlas.height > 0
+        {
+            let bounds = emit_icon_geometry(
+                self.data,
+                icon,
+                atlas.width,
+                atlas.height,
+                layer,
+                &slot.sample,
+                st.mat,
+                st.pos,
+                st.opacity,
+                st.color_tint,
+                st.color_mul,
+                st.color_add,
+                effective_mask_op,
+                st.clip_rect,
+                &self.ffd_pool,
+                &slot.ffd_indices[..slot.ffd_count as usize],
+                draw_list.as_deref_mut(),
+            );
+            self.eval_pool[eval_base + i].bounds = bounds;
+        }
+
+        if layer.layer_type == LayerType::Motion
+            && let Some(child_motion_idx) = slot.sample.nested_motion_idx
+        {
+            let child_mdef = &self.data.motions[child_motion_idx as usize];
+            let raw_child_time = (slot.layer_time - slot.sample.keyframe_start_time)
+                + slot.sample.nested_time_offset;
+            let wrapped_child_time = wrap_child_motion_time(child_mdef, raw_child_time);
+            let child_time = self.effective_motion_time(child_motion_idx, wrapped_child_time);
+
+            let child_ctx = ParentContext {
+                mat: st.mat,
+                pos: st.pos,
+                opacity: st.opacity,
+                color_tint: st.color_tint,
+                color_mul: st.color_mul,
+                color_add: st.color_add,
+                clip_rect: st.clip_rect,
+                mask_mode: effective_mask_op,
+                ffd_count: slot.ffd_count as usize,
+                ffd_indices: slot.ffd_indices,
+            };
+            self.eval_motion_recursive(
+                child_motion_idx,
+                child_time,
+                child_ctx,
+                false,
+                depth + 1,
+                mode,
+                draw_list.as_deref_mut(),
+            );
+        }
+
+        if layer.stencil_type == StencilType::UseMask
+            && layer.layer_type == LayerType::Motion
+            && let Some(dl) = draw_list
+        {
+            dl.push_mask_op(MaskOp::PopMask);
         }
     }
 }
@@ -1795,6 +2112,7 @@ fn sample_layer_keyframes(
     layer: &LayerDef,
     kfs: &[Keyframe],
     time: f32,
+    motion_last_time: f32,
 ) -> Option<SampledFrame> {
     if kfs.is_empty() {
         return None;
@@ -1803,10 +2121,25 @@ fn sample_layer_keyframes(
         return None;
     }
     let pos = kfs.partition_point(|k| k.time <= time);
-    let i0 = pos.saturating_sub(1);
-    let k0 = &kfs[i0];
+    let mut i0 = pos.saturating_sub(1);
+    let mut k0 = &kfs[i0];
     if matches!(k0.kind, KeyframeKind::Empty) {
-        return None;
+        // Verified `sgre_steam.exe` `sub_14050f200` (`min(frame, lastTime - 1.0)`): M2LIB places
+        // a sentinel `Empty` keyframe at `t == lastTime` on non-looping clips. When a finished
+        // clip sits at `time >= lastTime`, hold the immediately preceding active keyframe instead
+        // of vanishing into the end sentinel.
+        if motion_last_time > 0.0
+            && i0 > 0
+            && i0 + 1 == kfs.len()
+            && (k0.time - motion_last_time).abs() <= 1e-3
+            && time >= motion_last_time
+            && !matches!(kfs[i0 - 1].kind, KeyframeKind::Empty)
+        {
+            i0 -= 1;
+            k0 = &kfs[i0];
+        } else {
+            return None;
+        }
     }
 
     let can_interp = matches!(k0.kind, KeyframeKind::Interpolated)
@@ -2088,6 +2421,7 @@ fn emit_icon_geometry(
                 mask_op,
                 clip_rect,
             );
+            dl.set_last_z(world_pos[2]);
         } else {
             for &[vx, vy] in src_verts {
                 let local_x = mm[0] * vx + mm[1] * vy + mm[2];
@@ -2183,6 +2517,7 @@ fn emit_icon_geometry(
                 mask_op,
                 clip_rect,
             );
+            dl.set_last_z(world_pos[2]);
         } else {
             for r in 0..rows {
                 let ly = ((r as f32) * inv_div) * icon.height - total_oy;
@@ -2267,6 +2602,7 @@ fn emit_icon_geometry(
             mask_op,
             clip_rect,
         );
+        dl.set_last_z(world_pos[2]);
     }
 
     Some(Rect2D::new(min_x, min_y, max_x, max_y))
@@ -2737,6 +3073,7 @@ mod tests {
                 layers: RangeU32::new(0, 3),
                 parameters: RangeU32::new(0, 1),
                 variable_tracks: RangeU32::EMPTY,
+                priority: RangeU32::EMPTY,
             }],
             layers: vec![
                 LayerDef {
@@ -2808,6 +3145,8 @@ mod tests {
             }],
             variable_tracks: Vec::new(),
             variable_keyframes: Vec::new(),
+            priority_keyframes: Vec::new(),
+            priority_indices: Vec::new(),
             chara_index,
         }
     }
@@ -2988,6 +3327,7 @@ mod tests {
             layers: RangeU32::new(child_layer_start, 1),
             parameters: RangeU32::new(1, 1),
             variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
         });
 
         // Add parent motion `"host"` with a single `LayerType::Motion` pointing to `child_pose`.
@@ -3033,6 +3373,7 @@ mod tests {
             layers: RangeU32::new(host_layer_start, 1),
             parameters: RangeU32::EMPTY,
             variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
         });
         data.charas[0].motions = RangeU32::new(0, 3);
 
@@ -3227,6 +3568,7 @@ mod tests {
             layers: RangeU32::new(layer_start, uids.len() as u32),
             parameters: RangeU32::new(head_param_start, 2),
             variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
         });
         data.charas[0].motions = RangeU32::new(0, emote_motion_idx + 1);
 
@@ -3797,5 +4139,160 @@ mod tests {
                 assert!(v.uv[0].is_finite() && v.uv[1].is_finite());
             }
         }
+    }
+
+    #[test]
+    fn z_depth_sorting_and_empty_stencil_end_sentinel() {
+        let mut data = make_synthetic_motion();
+
+        // Build a motion with:
+        // [0] front Obj at z = 20.0 (t=0..10, Empty sentinel at t=10 == last_time)
+        // [1] StencilComposite WriteMask (active t=0..5, Empty at t=5..10)
+        // [2] child Obj of [1] at z = 5.0 (active t=0..10, Empty sentinel at t=10)
+        let make_kf = |time: f32, kind: KeyframeKind, z: f32, icon_idx: Option<u32>| Keyframe {
+            time,
+            kind,
+            mask: 0,
+            icon_idx,
+            nested_motion: None,
+            nested_ctrl: crate::model::NestedMotionCtrl::default(),
+            origin: [0.0, 0.0],
+            coord: [0.0, 0.0, z],
+            flip: [false, false],
+            angle_deg: 0.0,
+            zoom: [1.0, 1.0],
+            slant: [0.0, 0.0],
+            opacity: 255.0,
+            colors: [0x8080_80ff; 4],
+            uniform_color: true,
+            color_weight: 0x8080_80ff,
+            blend: BlendMode::Normal,
+            raw_bm: 0x10,
+            time_interval: 0,
+            curves: KeyframeCurves::LINEAR,
+            bezier_patch_idx: None,
+            coord_path_idx: None,
+        };
+        let kf_start = data.keyframes.len() as u32;
+        // Layer 0 keyframes: [0]=t0 Step z=20, [1]=t10 Empty
+        data.keyframes
+            .push(make_kf(0.0, KeyframeKind::Step, 20.0, Some(0)));
+        data.keyframes
+            .push(make_kf(10.0, KeyframeKind::Empty, 20.0, None));
+        // Layer 1 (StencilComposite WriteMask) keyframes: [2]=t0 Step, [3]=t5 Empty, [4]=t10 Empty
+        data.keyframes
+            .push(make_kf(0.0, KeyframeKind::Step, 5.0, Some(0)));
+        data.keyframes
+            .push(make_kf(5.0, KeyframeKind::Empty, 5.0, None));
+        data.keyframes
+            .push(make_kf(10.0, KeyframeKind::Empty, 5.0, None));
+        // Layer 2 (child Obj) keyframes: [5]=t0 Interpolated z=5, [6]=t10 Empty
+        data.keyframes
+            .push(make_kf(0.0, KeyframeKind::Interpolated, 5.0, Some(0)));
+        data.keyframes
+            .push(make_kf(10.0, KeyframeKind::Empty, 5.0, None));
+
+        let layer_start = data.layers.len() as u32;
+        data.layers.push(LayerDef {
+            label: "front_obj".to_owned(),
+            uid: None,
+            layer_type: LayerType::Obj,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 1,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(kf_start, 2),
+        });
+        data.layers.push(LayerDef {
+            label: "wipe_mask".to_owned(),
+            uid: None,
+            layer_type: LayerType::StencilComposite,
+            stencil_type: StencilType::WriteMask,
+            shape: ShapeType::Point,
+            parent_rel: -1,
+            subtree_end_rel: 3,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(kf_start + 2, 3),
+        });
+        data.layers.push(LayerDef {
+            label: "back_window".to_owned(),
+            uid: None,
+            layer_type: LayerType::Obj,
+            stencil_type: StencilType::None,
+            shape: ShapeType::Point,
+            parent_rel: 1,
+            subtree_end_rel: 3,
+            inherit_mask: inherit_mask::ALL_TRANSFORM | inherit_mask::OPACITY,
+            transform_order: TransformOp::DEFAULT_ORDER,
+            rotate_transition: 0,
+            parameterize: None,
+            has_color_modifier: false,
+            mesh_transform: false,
+            mesh_sync_child_mask: 0,
+            mesh_division: 0,
+            mesh_combine: false,
+            keyframes: RangeU32::new(kf_start + 5, 2),
+        });
+
+        let midx = data.motions.len() as u32;
+        data.motions.push(MotionDef {
+            name: "z_and_stencil".to_owned(),
+            last_time: 10.0,
+            loop_time: -1.0,
+            bounds: None,
+            parameterize: None,
+            layers: RangeU32::new(layer_start, 3),
+            parameters: RangeU32::EMPTY,
+            variable_tracks: RangeU32::EMPTY,
+            priority: RangeU32::EMPTY,
+        });
+        data.charas[0].motions = RangeU32::new(0, midx + 1);
+
+        let mut player = MotionPlayer::new(&data);
+        player
+            .play_chara("ui", "z_and_stencil", PlayFlags::NONE)
+            .unwrap();
+        let mut dl = DrawList::new();
+
+        // At t = 2.0: stencil mask is active (`PushMask` -> `UseMask` -> `PopMask` at z=5),
+        // followed by `front_obj` at z=20 (sorted back-to-front by ascending Z).
+        player.set_frame(2.0);
+        player.evaluate(&mut dl);
+        let cmds = dl.commands();
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[0].mask_op, MaskOp::PushMask);
+        assert_eq!(cmds[1].mask_op, MaskOp::UseMask);
+        assert_eq!(cmds[2].mask_op, MaskOp::PopMask);
+        assert_eq!(cmds[3].mask_op, MaskOp::None);
+        assert!(cmds[1].z < cmds[3].z);
+
+        // At t = 10.0 (`last_time`): stencil mask is `Empty` (passthrough), both `back_window`
+        // (z=5) and `front_obj` (z=20) hold their final active keyframes before the end sentinel
+        // and draw unmasked in ascending Z order.
+        player.set_frame(10.0);
+        player.evaluate(&mut dl);
+        let cmds = dl.commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].mask_op, MaskOp::None);
+        assert_eq!(cmds[1].mask_op, MaskOp::None);
+        assert!((cmds[0].z - 5.0).abs() < 1e-3);
+        assert!((cmds[1].z - 20.0).abs() < 1e-3);
     }
 }

@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use m2_archive::{PsbRef, ValueRef};
@@ -112,6 +112,7 @@ pub fn parse_motion_psb_meta(bytes: &[u8], path: &str) -> Option<MotionResourceM
 
 struct MotionHandle {
     id: u64,
+    scene: Weak<RefCell<SceneGraph>>,
     flip_x: bool,
     flip_y: bool,
     slant_x: f32,
@@ -125,6 +126,17 @@ struct MotionHandle {
     coordinate: i32,
     transform_order: i32,
     event_enabled: bool,
+}
+
+impl Drop for MotionHandle {
+    fn drop(&mut self) {
+        if let Some(sc) = self.scene.upgrade()
+            && let Ok(mut sg) = sc.try_borrow_mut()
+        {
+            sg.motions.remove(&self.id);
+            sg.stop_tweens(self.id);
+        }
+    }
 }
 
 struct SetterGetterState {
@@ -179,6 +191,7 @@ impl Default for SetterGetterState {
 
 struct EmoteHandle {
     id: u64,
+    scene: Weak<RefCell<SceneGraph>>,
     owner_val: Value,
     queuing: bool,
     mesh_div: f32,
@@ -188,6 +201,17 @@ struct EmoteHandle {
     bust_scale: f32,
     mirror: bool,
     blink_enabled: bool,
+}
+
+impl Drop for EmoteHandle {
+    fn drop(&mut self) {
+        if let Some(sc) = self.scene.upgrade()
+            && let Ok(mut sg) = sc.try_borrow_mut()
+        {
+            sg.emotes.remove(&self.id);
+            sg.stop_tweens(self.id);
+        }
+    }
 }
 
 /// Registers `Motion`, `MotionLayerSetter`, `MotionLayerGetter`, `Emote`, `MOTION`, and `EMOTE`.
@@ -753,6 +777,8 @@ fn new_motion_node(init: MotionNodeInit) -> MotionNode {
         variables: BTreeMap::new(),
         layer_names: init.layer_names,
         layer_overrides: BTreeMap::new(),
+        parent_motion_id: None,
+        parent_layer_name: None,
         eval_rev: 0,
     }
 }
@@ -766,43 +792,60 @@ fn create_child_motion_instance(
 ) -> Value {
     let inst = SqClass::create_instance(mcls);
     let mut sg = scene.borrow_mut();
-    let id = sg.alloc_id();
 
-    // If the parent motion has real `MotionData` and a nested `LayerType::Motion` keyframe on
-    // `layer_name`, pre-bind this child `Motion` to that nested character/motion clip!
-    let mut chara = String::new();
-    let mut motion = String::new();
-    let mut resource_path = String::new();
-    let mut data: Option<Arc<m2_motion::MotionData>> = None;
-    let mut last_time = 0.0f32;
-    let mut loop_time = -1.0f32;
-    let mut layer_names = Vec::new();
+    // Reuse an existing proxy `MotionNode` for `(parent_motion_id, layer_name)` so repeated
+    // `getLayerGetter(name).getMotion()` calls never leak duplicate scene nodes.
+    let existing_id = parent_motion_id.and_then(|pmid| {
+        sg.motions
+            .values()
+            .find(|m| {
+                m.parent_motion_id == Some(pmid)
+                    && m.parent_layer_name.as_deref() == Some(layer_name)
+            })
+            .map(|m| m.id)
+    });
 
-    if let Some(pmid) = parent_motion_id {
-        if let Some(pm) = sg.motions.get(&pmid) {
-            resource_path = pm.resource_path.clone();
-            data = pm.data.as_ref().map(Arc::clone);
-            if let Some(ref md) = pm.data {
-                if let Some(ci) = md.find_chara(&pm.chara) {
-                    if let Some(mi) = md.find_motion(ci, &pm.motion) {
-                        if let Some(ld) =
-                            md.motion_layers(mi).iter().find(|l| l.label == layer_name)
-                        {
-                            let kfs = md.layer_keyframes(ld);
-                            if let Some(nm) = kfs.iter().find_map(|k| k.nested_motion) {
-                                if let Some(ch) = md.charas.get(nm.chara_idx as usize) {
-                                    chara = ch.name.clone();
-                                }
-                                if let Some(mdef) = md.motions.get(nm.motion_idx as usize) {
-                                    motion = mdef.name.clone();
-                                    last_time = mdef.last_time;
-                                    loop_time = mdef.loop_time;
-                                    layer_names = md
-                                        .motion_layers(nm.motion_idx)
-                                        .iter()
-                                        .filter(|l| l.parent_rel < 0)
-                                        .map(|l| l.label.clone())
-                                        .collect();
+    let id = if let Some(eid) = existing_id {
+        eid
+    } else {
+        let id = sg.alloc_id();
+
+        // If the parent motion has real `MotionData` and a nested `LayerType::Motion` keyframe on
+        // `layer_name`, pre-bind this child `Motion` to that nested character/motion clip.
+        let mut chara = String::new();
+        let mut motion = String::new();
+        let mut resource_path = String::new();
+        let mut data: Option<Arc<m2_motion::MotionData>> = None;
+        let mut last_time = 0.0f32;
+        let mut loop_time = -1.0f32;
+        let mut layer_names = Vec::new();
+
+        if let Some(pmid) = parent_motion_id {
+            if let Some(pm) = sg.motions.get(&pmid) {
+                resource_path = pm.resource_path.clone();
+                data = pm.data.as_ref().map(Arc::clone);
+                if let Some(ref md) = pm.data {
+                    if let Some(ci) = md.find_chara(&pm.chara) {
+                        if let Some(mi) = md.find_motion(ci, &pm.motion) {
+                            if let Some(ld) =
+                                md.motion_layers(mi).iter().find(|l| l.label == layer_name)
+                            {
+                                let kfs = md.layer_keyframes(ld);
+                                if let Some(nm) = kfs.iter().find_map(|k| k.nested_motion) {
+                                    if let Some(ch) = md.charas.get(nm.chara_idx as usize) {
+                                        chara = ch.name.clone();
+                                    }
+                                    if let Some(mdef) = md.motions.get(nm.motion_idx as usize) {
+                                        motion = mdef.name.clone();
+                                        last_time = mdef.last_time;
+                                        loop_time = mdef.loop_time;
+                                        layer_names = md
+                                            .motion_layers(nm.motion_idx)
+                                            .iter()
+                                            .filter(|l| l.parent_rel < 0)
+                                            .map(|l| l.label.clone())
+                                            .collect();
+                                    }
                                 }
                             }
                         }
@@ -810,11 +853,8 @@ fn create_child_motion_instance(
                 }
             }
         }
-    }
 
-    sg.motions.insert(
-        id,
-        new_motion_node(MotionNodeInit {
+        let mut node = new_motion_node(MotionNodeInit {
             id,
             layer_id: parent_layer_id,
             resource_path,
@@ -824,11 +864,16 @@ fn create_child_motion_instance(
             last_time,
             loop_time,
             layer_names,
-        }),
-    );
+        });
+        node.parent_motion_id = parent_motion_id;
+        node.parent_layer_name = Some(layer_name.to_owned());
+        sg.motions.insert(id, node);
+        id
+    };
     drop(sg);
     inst.borrow_mut().set_userdata(MotionHandle {
         id,
+        scene: Rc::downgrade(scene),
         flip_x: false,
         flip_y: false,
         slant_x: 0.0,
@@ -1302,6 +1347,7 @@ fn build_motion_class(
                 if let Some(inst) = args.this(vm).as_instance().cloned() {
                     inst.borrow_mut().set_userdata(MotionHandle {
                         id,
+                        scene: Rc::downgrade(&sc),
                         flip_x: false,
                         flip_y: false,
                         slant_x: 0.0,
@@ -3034,6 +3080,7 @@ fn build_emote_class(scene: Rc<RefCell<SceneGraph>>, vfs: Rc<RefCell<Vfs>>) -> C
                 if let Some(inst) = args.this(vm).as_instance().cloned() {
                     inst.borrow_mut().set_userdata(EmoteHandle {
                         id,
+                        scene: Rc::downgrade(&sc),
                         owner_val: owner_arg.unwrap_or(Value::Null),
                         queuing: false,
                         mesh_div: 1.0,

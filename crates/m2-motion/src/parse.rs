@@ -29,10 +29,11 @@ use crate::model::{
     EmoteTimelineTrack, EmoteVariableDef, EmoteVariablePreset, EyeControlDef, EyebrowControlDef,
     IconDef, IconMesh, Keyframe, KeyframeCurves, KeyframeKind, LayerDef, LayerType, MotionData,
     MotionDef, MotionKind, MouthControlDef, NestedMotionCtrl, NestedMotionRef, ParameterDef,
-    RangeU32, ScreenSize, ShapeType, SplineKnot, SplineSegment, StencilType, TransformOp,
-    VariableKeyframe, VariableTrack, VelvetyBloomDef, VelvetyCatenaryDef, VelvetyCommonParams,
-    VelvetyInventory, VelvetyJellyDef, VelvetyJellyTress, VelvetyPartNode, VelvetyStretchDef,
-    VelvetyStringDef, VelvetyStringTress, VelvetySynchronizeDef, normalize_emote_label,
+    PriorityKeyframe, RangeU32, ScreenSize, ShapeType, SplineKnot, SplineSegment, StencilType,
+    TransformOp, VariableKeyframe, VariableTrack, VelvetyBloomDef, VelvetyCatenaryDef,
+    VelvetyCommonParams, VelvetyInventory, VelvetyJellyDef, VelvetyJellyTress, VelvetyPartNode,
+    VelvetyStretchDef, VelvetyStringDef, VelvetyStringTress, VelvetySynchronizeDef,
+    normalize_emote_label,
 };
 
 /// Pre-resolved PSB name trie IDs for hot fields so object lookups run as O(log N) binary searches
@@ -117,6 +118,7 @@ struct NameIds {
     layer: Option<u32>,
     parameter: Option<u32>,
     variable: Option<u32>,
+    priority: Option<u32>,
     id: Option<u32>,
     discretization: Option<u32>,
     range_begin: Option<u32>,
@@ -201,6 +203,7 @@ impl NameIds {
             layer: f("layer"),
             parameter: f("parameter"),
             variable: f("variable"),
+            priority: f("priority"),
             id: f("id"),
             discretization: f("discretization"),
             range_begin: f("rangeBegin"),
@@ -411,6 +414,8 @@ impl MotionData {
         let mut parameters: Vec<ParameterDef> = Vec::new();
         let mut variable_tracks: Vec<VariableTrack> = Vec::new();
         let mut variable_keyframes: Vec<VariableKeyframe> = Vec::new();
+        let mut priority_keyframes: Vec<PriorityKeyframe> = Vec::new();
+        let mut priority_indices: Vec<u32> = Vec::new();
         let mut bezier_patches: Vec<[[f32; 2]; 16]> = Vec::new();
         let mut coord_paths: Vec<CoordPath> = Vec::new();
         let mut chara_index: HashMap<String, u32> = HashMap::new();
@@ -472,6 +477,7 @@ impl MotionData {
                             layers: RangeU32::EMPTY,
                             parameters: RangeU32::EMPTY,
                             variable_tracks: RangeU32::EMPTY,
+                            priority: RangeU32::EMPTY,
                         });
                         motion_objs.push(mobj);
                     }
@@ -603,6 +609,36 @@ impl MotionData {
                 }
                 let layer_len = (layers.len() as u32) - layer_start;
 
+                // Dynamic layer priority track (`motion.priority`, `sgre_steam.exe` `0x14051cfb0`).
+                let prio_start = priority_keyframes.len() as u32;
+                if let Some(ValueRef::List(plist)) = get_val(mobj, ids.priority)? {
+                    priority_keyframes.reserve(plist.len());
+                    for pitem in plist.iter() {
+                        if let ValueRef::Object(pobj) = pitem? {
+                            let time = get_f32(pobj, ids.time)?.unwrap_or(0.0);
+                            let idx_start = priority_indices.len() as u32;
+                            if let Some(ValueRef::List(clist)) = get_val(pobj, ids.content)? {
+                                priority_indices.reserve(clist.len());
+                                for citem in clist.iter() {
+                                    if let Some(v) = val_to_i32(citem?)
+                                        && let Ok(u) = u32::try_from(v)
+                                    {
+                                        priority_indices.push(u);
+                                    }
+                                }
+                            }
+                            let idx_len = (priority_indices.len() as u32) - idx_start;
+                            if idx_len > 0 {
+                                priority_keyframes.push(PriorityKeyframe {
+                                    time,
+                                    order: RangeU32::new(idx_start, idx_len),
+                                });
+                            }
+                        }
+                    }
+                }
+                let prio_len = (priority_keyframes.len() as u32) - prio_start;
+
                 let mdef = &mut motions[m_idx];
                 mdef.last_time = last_time;
                 mdef.loop_time = loop_time;
@@ -611,6 +647,7 @@ impl MotionData {
                 mdef.layers = RangeU32::new(layer_start, layer_len);
                 mdef.parameters = RangeU32::new(param_start, param_len);
                 mdef.variable_tracks = RangeU32::new(var_start, var_len);
+                mdef.priority = RangeU32::new(prio_start, prio_len);
             }
         }
 
@@ -637,6 +674,8 @@ impl MotionData {
             parameters,
             variable_tracks,
             variable_keyframes,
+            priority_keyframes,
+            priority_indices,
             chara_index,
         })
     }

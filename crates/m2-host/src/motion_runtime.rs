@@ -152,12 +152,12 @@ pub fn build_motion_player<'a>(
         return None;
     }
 
-    let motion_name = if !node.motion.is_empty() {
-        node.motion.as_str()
-    } else {
-        let cidx = data.find_chara(chara_name)?;
-        data.chara_motions(cidx).first()?.name.as_str()
-    };
+    // An unplayed `Motion` (`motion == ""`) has no active clip and must not draw (e.g. `topmenu`
+    // fade overlays created on a layer before `play("fade")` is called).
+    if node.motion.is_empty() {
+        return None;
+    }
+    let motion_name = node.motion.as_str();
     if player.play(motion_name, PlayFlags::FORCE).is_err() {
         return None;
     }

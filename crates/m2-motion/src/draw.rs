@@ -193,6 +193,8 @@ pub struct DrawCommand {
     pub mask_op: MaskOp,
     /// Optional active scissor/clip rectangle from an ancestor `LayerType::Clip` layer.
     pub clip_rect: Option<Rect2D>,
+    /// Evaluated world Z depth (`world_pos[2]`, `sgre_steam.exe` `sub_14050bf90` `field_28`).
+    pub z: f32,
 }
 
 /// Reusable, GPU-independent 2D draw list populated by [`crate::MotionPlayer::evaluate`].
@@ -312,6 +314,7 @@ impl DrawList {
             color_add,
             mask_op,
             clip_rect,
+            z: 0.0,
         });
     }
 
@@ -348,6 +351,7 @@ impl DrawList {
             color_add,
             mask_op,
             clip_rect,
+            z: 0.0,
         });
     }
 
@@ -365,7 +369,73 @@ impl DrawList {
             color_add: [0.0; 4],
             mask_op,
             clip_rect: None,
+            z: 0.0,
         });
+    }
+
+    /// Sets the world Z depth on the most recently pushed [`DrawCommand`].
+    #[inline]
+    pub(crate) fn set_last_z(&mut self, z: f32) {
+        if let Some(cmd) = self.commands.last_mut() {
+            cmd.z = z;
+        }
+    }
+
+    /// Stable-sorts draw commands back-to-front by [`DrawCommand::z`] (ascending `z`, matching
+    /// M2LIB/E-mote where larger `z` is closer to the camera, e.g. `追加パーツプレーン_le0..4`
+    /// at `176..172`), keeping `[PushMask .. PopMask]` stencil scopes intact as atomic groups.
+    ///
+    /// Fast-paths in O(N) with zero allocations when all commands share the same `z`.
+    pub(crate) fn sort_by_z_back_to_front(&mut self) {
+        if self.commands.len() <= 1 {
+            return;
+        }
+        let first_z = self.commands[0].z;
+        if self.commands.iter().all(|c| c.z == first_z) {
+            return;
+        }
+
+        // Group commands into atomic spans so stencil scopes (`PushMask .. PopMask`) stay contiguous.
+        // Built only when a motion uses non-uniform Z depths (e.g. E-mote rigs).
+        let mut groups: Vec<(f32, usize, usize)> = Vec::with_capacity(self.commands.len());
+        let mut i = 0usize;
+        while i < self.commands.len() {
+            let start = i;
+            let mut z = self.commands[i].z;
+            if self.commands[i].mask_op == MaskOp::PushMask {
+                let mut depth = 1usize;
+                i += 1;
+                while i < self.commands.len() && depth > 0 {
+                    match self.commands[i].mask_op {
+                        MaskOp::PushMask => depth += 1,
+                        MaskOp::PopMask => depth -= 1,
+                        MaskOp::UseMask => {
+                            if z == 0.0 && self.commands[i].z != 0.0 {
+                                z = self.commands[i].z;
+                            }
+                        }
+                        MaskOp::None => {}
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            groups.push((z, start, i));
+        }
+
+        if groups.windows(2).all(|w| w[0].0.total_cmp(&w[1].0).is_le()) {
+            return;
+        }
+
+        groups.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Reorder commands according to the sorted groups.
+        let mut sorted: Vec<DrawCommand> = Vec::with_capacity(self.commands.len());
+        for &(_, start, end) in &groups {
+            sorted.extend_from_slice(&self.commands[start..end]);
+        }
+        self.commands = sorted;
     }
 
     /// Begins a direct mesh write returning `(vertex_start, index_start)` for zero-copy vertex
@@ -416,6 +486,7 @@ impl DrawList {
             color_add,
             mask_op,
             clip_rect,
+            z: 0.0,
         });
     }
 }

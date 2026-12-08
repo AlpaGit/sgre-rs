@@ -195,10 +195,14 @@ pub struct LayerNode {
     pub base_clip_rect: Option<[f32; 4]>,
     /// Optional source sub-rectangle `[left, top, width, height]` (`assignImageRange`).
     pub src_rect: Option<[f32; 4]>,
-    /// Solid fill color (`0xAA_RR_GG_BB`) for `FillRect` or tinted solid layers.
+    /// Solid fill color (`0xRR_GG_BB_AA` per `MFillRect::slot_4` @ `0x14004e3b0`) for `FillRect`
+    /// or screen background color.
     pub fill_color: Option<u32>,
     /// VFS path to the backing image/texture resource (if any).
     pub resource_path: Option<String>,
+    /// Optional [`MovieNode::id`] bound to this `RawTex`/`LayerRawTex` via
+    /// `MovieDecoder::drawTo` (`sgre_steam.exe` `0x14008a610`).
+    pub movie_id: Option<u64>,
 }
 
 /// Metadata extracted from a real M2LIB `motion/*.psb` PSB file.
@@ -290,6 +294,12 @@ pub struct MotionNode {
     pub layer_names: Vec<String>,
     /// Per-layer overrides applied by Squirrel `MotionLayerSetter` handles.
     pub layer_overrides: BTreeMap<String, MotionLayerOverride>,
+    /// When this node is a nested child proxy returned by `MotionLayerGetter::getMotion()`,
+    /// holds the owning parent [`MotionNode::id`] so renderers avoid drawing it a second time at
+    /// root `(0, 0)`.
+    pub parent_motion_id: Option<u64>,
+    /// Layer name inside `parent_motion_id` when this node is a nested child proxy.
+    pub parent_layer_name: Option<String>,
     /// Monotonic revision bumped whenever transform/time/variables/overrides mutate.
     pub eval_rev: u64,
 }
@@ -549,6 +559,9 @@ pub struct MovieNode {
     pub use_alpha: bool,
     pub visible: bool,
     pub opacity: f32,
+    /// `true` once `MovieDecoder::drawTo(target)` (`0x14008a610`) has blitted this movie into a
+    /// `RawTex`/`LayerRawTex` layer, meaning it renders through that layer rather than standalone.
+    pub drawn_to_layer: bool,
 }
 
 /// Discrete event emitted during [`crate::Host::boot`] or [`crate::Host::step`].
@@ -732,12 +745,14 @@ impl SceneGraph {
                 clip_rect: None,
                 base_clip_rect: None,
                 src_rect: None,
+                // `MFillRect` constructor (`0x14004e2f0`) initializes color to `0` (transparent).
                 fill_color: if kind == LayerKind::FillRect {
-                    Some(0xFFFF_FFFF)
+                    Some(0)
                 } else {
                     None
                 },
                 resource_path: None,
+                movie_id: None,
             },
         );
         id

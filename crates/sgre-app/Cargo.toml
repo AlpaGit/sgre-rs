@@ -1,0 +1,23 @@
+[package]
+name = "sgre-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Interactive PC runtime and headless visual verification runner for STEINS;GATE RE:BOOT (winit + wgpu + cpal + m2-audio + WebM VP9/Opus)"
+
+[dependencies]
+anyhow.workspace = true
+cpal = "0.15"
+m2-archive = { path = "../m2-archive" }
+m2-audio = { path = "../m2-audio" }
+m2-host = { path = "../m2-host" }
+m2-media = { path = "../m2-media" }
+m2-motion = { path = "../m2-motion" }
+m2-render = { path = "../m2-render" }
+png = "0.17"
+pollster = "0.4"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "24"
+winit = "0.30"
