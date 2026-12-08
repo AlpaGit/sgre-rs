@@ -53,6 +53,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "m2-motion"
+version = "0.1.0"
+dependencies = [
+ "m2-archive",
+ "m2-media",
+ "thiserror",
+]
+
+[[package]]
 name = "m2-squirrel"
 version = "0.1.0"
 dependencies = [
