@@ -6,6 +6,7 @@
 //! by [`PackCache`] (bounded RAM + persistent LRU disk cache with automatic per-archive `sha256`
 //! invalidation).
 
+use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,15 @@ use crate::manifest::{
 const MAX_META_BYTES: u64 = 32 * 1024 * 1024;
 /// Upper bound on a single archive entry Range download (256 MiB).
 const MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+/// Archive size threshold (256 MiB) above which a lightweight `HEAD` request is sent once
+/// before the first `Range` request so cold CDN edge PoPs populate object metadata and serve
+/// `206 Partial Content` immediately instead of bypassing to a full `200 OK`.
+const CDN_WARMUP_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum archive size (16 MiB) for which a full-object `200 OK` on `offset == 0` may ever be
+/// accepted as a fallback. Larger archives strictly require `206 Partial Content`.
+const MAX_FULL_200_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum allowed `Content-Length` slack (64 KiB) above requested `len` before rejecting `200 OK`.
+const MAX_200_CONTENT_LEN_SLACK: u64 = 65_536;
 /// Retry backoff schedule (ms) for transient mobile network errors / 5xx responses.
 const RANGE_RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(100), Some(300), None];
 /// Header prefix cached in RAM for WebM streaming (256 KiB covers EBML + Tracks + Cues prefix).
@@ -73,6 +83,9 @@ pub struct HttpPackClient {
     agent: ureq::Agent,
     manifest: PackManifest,
     cache: Mutex<PackCache>,
+    // Tracks large-archive URLs already primed with a lightweight `HEAD` request so each
+    // multi-hundred-MiB archive only pays one 0-byte warmup probe per session.
+    warmed_urls: Mutex<HashSet<String>>,
 }
 
 impl HttpPackClient {
@@ -137,6 +150,7 @@ impl HttpPackClient {
             agent,
             manifest,
             cache: Mutex::new(cache),
+            warmed_urls: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -253,6 +267,9 @@ impl HttpPackClient {
         }
 
         let url = versioned_url(&self.base_url, body_rel_path, sha256);
+        if body_size >= CDN_WARMUP_THRESHOLD_BYTES {
+            self.ensure_cdn_warmed(&url);
+        }
         let mut buf = Vec::with_capacity(len);
         fetch_range_with_retry(&self.agent, &url, offset, len, body_size, &mut buf, None)
             .map_err(|e| HostError::Io(std::io::Error::other(e.to_string())))?;
@@ -269,6 +286,28 @@ impl HttpPackClient {
             guard.put_range(cache_key, Arc::clone(&arc));
         }
         Ok(arc)
+    }
+
+    /// Sends a single lightweight `HEAD` probe (0 body bytes) before the first `Range` request on
+    /// large archives (`>= 256 MiB`) so cold CDN PoPs answer with `206 Partial Content` on the
+    /// first range read instead of returning `200 OK` (`BYPASS`).
+    fn ensure_cdn_warmed(&self, url: &str) {
+        {
+            let guard = self.warmed_urls.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.contains(url) {
+                return;
+            }
+        }
+        match send_head_probe(&self.agent, url) {
+            Ok(status) => {
+                tracing::debug!(%url, status, "primed large archive URL with HEAD before Range");
+                let mut guard = self.warmed_urls.lock().unwrap_or_else(|p| p.into_inner());
+                guard.insert(url.to_owned());
+            }
+            Err(err) => {
+                tracing::warn!(%url, %err, "HEAD warmup probe failed; continuing to Range request");
+            }
+        }
     }
 }
 
@@ -472,50 +511,56 @@ impl HttpRangeStream {
 
         let agent = build_http_agent(Duration::from_secs(30));
         let range_end = (STREAM_HEADER_CACHE_BYTES - 1) as u64;
-        let resp = agent
-            .get(&url)
-            .header("Range", format!("bytes=0-{range_end}"))
-            .header("Accept-Encoding", "identity")
-            .call()
-            .with_context(|| format!("HTTP Range probe failed for {url}"))?;
+        let mut head_retried = false;
+        let (total_size, header) = loop {
+            let resp = agent
+                .get(&url)
+                .header("Range", format!("bytes=0-{range_end}"))
+                .header("Accept-Encoding", "identity")
+                .call()
+                .with_context(|| format!("HTTP Range probe failed for {url}"))?;
 
-        let status = resp.status().as_u16();
-        let (total_size, header) = match status {
-            206 => {
-                let cr = resp
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok())
-                    .context("206 response missing Content-Range")?;
-                let total = parse_content_range_total(cr)
-                    .with_context(|| format!("invalid Content-Range: {cr:?}"))?;
-                let expect = (total as usize).min(STREAM_HEADER_CACHE_BYTES);
-                let mut header = Vec::with_capacity(expect);
-                read_body_cancellable(resp.into_body(), &mut header, expect, Some(&cancel))?;
-                (total, header)
-            }
-            200 => {
-                let content_len = resp
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok());
-                if let Some(len) = content_len
-                    && len <= STREAM_HEADER_CACHE_BYTES as u64
-                {
-                    let mut header = Vec::with_capacity(len as usize);
-                    read_body_cancellable(
-                        resp.into_body(),
-                        &mut header,
-                        len as usize,
-                        Some(&cancel),
-                    )?;
-                    (header.len() as u64, header)
-                } else {
+            let status = resp.status().as_u16();
+            match status {
+                206 => {
+                    let cr = resp
+                        .headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .context("206 response missing Content-Range")?;
+                    let total = parse_content_range_total(cr)
+                        .with_context(|| format!("invalid Content-Range: {cr:?}"))?;
+                    let expect = (total as usize).min(STREAM_HEADER_CACHE_BYTES);
+                    let mut header = Vec::with_capacity(expect);
+                    read_body_cancellable(resp.into_body(), &mut header, expect, Some(&cancel))?;
+                    break (total, header);
+                }
+                200 => {
+                    let content_len = parse_content_length(&resp);
+                    if let Some(len) = content_len
+                        && len <= STREAM_HEADER_CACHE_BYTES as u64
+                    {
+                        let mut header = Vec::with_capacity(len as usize);
+                        read_body_cancellable(
+                            resp.into_body(),
+                            &mut header,
+                            len as usize,
+                            Some(&cancel),
+                        )?;
+                        break (header.len() as u64, header);
+                    }
+                    // Drop the 200 response immediately without reading the body, prime with
+                    // HEAD once to clear cold CDN BYPASS, then retry Range.
+                    drop(resp);
+                    if !head_retried {
+                        head_retried = true;
+                        let _ = send_head_probe(&agent, &url);
+                        continue;
+                    }
                     bail!("server returned 200 OK instead of 206 Partial Content for {url}");
                 }
+                other => bail!("HTTP {other} for {url}"),
             }
-            other => bail!("HTTP {other} for {url}"),
         };
 
         Ok(Self {
@@ -712,6 +757,24 @@ fn fetch_full(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<Vec<u8>>
     Err(last_err.unwrap_or_else(|| anyhow!("failed to fetch {url}")))
 }
 
+fn send_head_probe(agent: &ureq::Agent, url: &str) -> Result<u16> {
+    let resp = agent
+        .head(url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|e| anyhow!("{url}: HEAD probe failed: {e}"))?;
+    let status = resp.status().as_u16();
+    drop(resp);
+    Ok(status)
+}
+
+fn parse_content_length<B>(resp: &ureq::http::Response<B>) -> Option<u64> {
+    resp.headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 fn fetch_range_with_retry(
     agent: &ureq::Agent,
     url: &str,
@@ -724,11 +787,14 @@ fn fetch_range_with_retry(
     let end = offset + (len as u64).saturating_sub(1);
     let range_hdr = format!("bytes={offset}-{end}");
     let mut last_err = None;
+    let mut head_retried = false;
+    let mut attempt = 0usize;
 
-    for backoff_ms in RANGE_RETRY_BACKOFFS_MS {
+    while attempt < RANGE_RETRY_BACKOFFS_MS.len() {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             bail!("cancelled");
         }
+        let backoff_ms = RANGE_RETRY_BACKOFFS_MS[attempt];
         let attempt_err = match agent
             .get(url)
             .header("Range", &range_hdr)
@@ -737,11 +803,45 @@ fn fetch_range_with_retry(
         {
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                if status == 206 || (status == 200 && offset == 0 && len as u64 == total_size) {
+                if status == 206 {
                     out.clear();
                     match read_body_cancellable(resp.into_body(), out, len, cancel) {
                         Ok(()) => return Ok(()),
                         Err(e) => e,
+                    }
+                } else if status == 200 {
+                    let content_len = parse_content_length(&resp);
+                    let is_partial = (len as u64) < total_size || offset > 0;
+                    let oversized_200 = content_len.is_some_and(|cl| {
+                        cl > (len as u64).saturating_add(MAX_200_CONTENT_LEN_SLACK)
+                    }) || total_size > MAX_FULL_200_ARCHIVE_BYTES;
+
+                    if !is_partial && !oversized_200 {
+                        out.clear();
+                        match read_body_cancellable(resp.into_body(), out, len, cancel) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => e,
+                        }
+                    } else {
+                        // Never drain a multi-hundred-MiB 200 OK body on mobile networks: drop
+                        // the response immediately, prime the CDN with a 0-byte HEAD, and retry
+                        // the Range request once.
+                        drop(resp);
+                        if !head_retried {
+                            head_retried = true;
+                            tracing::warn!(
+                                %url,
+                                range = %range_hdr,
+                                ?content_len,
+                                total_size,
+                                "received 200 OK instead of 206 Partial Content; priming with HEAD and retrying Range"
+                            );
+                            let _ = send_head_probe(agent, url);
+                            continue;
+                        }
+                        bail!(
+                            "{url}: server returned 200 OK (Content-Length={content_len:?}) instead of 206 Partial Content for Range {range_hdr} after HEAD prime"
+                        );
                     }
                 } else if matches!(status, 502..=504) && backoff_ms.is_some() {
                     anyhow!("{url}: transient HTTP {status} for Range {range_hdr}")
@@ -752,6 +852,7 @@ fn fetch_range_with_retry(
             Err(err) => anyhow!("{url}: {err}"),
         };
 
+        attempt += 1;
         let Some(ms) = backoff_ms else {
             return Err(attempt_err);
         };
@@ -1252,5 +1353,275 @@ mod tests {
         let mut next_buf = vec![0u8; 512];
         assert_eq!(stream.read_at(off + 2048, &mut next_buf).unwrap(), 512);
         assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn range_200_cold_cdn_drops_body_sends_head_and_retries_206() {
+        let target_payload = b"PSB\0exact_range_slice_after_head_prime!";
+        let offset = 4096u64;
+        let fake_total_size = 2 * 1024 * 1024 * 1024u64; // 2 GiB
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bg_methods = Arc::clone(&methods);
+
+        let server = std::thread::spawn(move || {
+            let mut primed = false;
+            // Expect exactly 3 requests: GET (cold 200) -> HEAD (primes) -> GET (206).
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let method = req_line.split_whitespace().next().unwrap_or("").to_owned();
+                let mut range_seen = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        range_seen = true;
+                    }
+                }
+                bg_methods.lock().unwrap().push(method.clone());
+
+                match method.as_str() {
+                    "HEAD" => {
+                        primed = true;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Length: {fake_total_size}\r\n\
+                             Accept-Ranges: bytes\r\n\
+                             Connection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                    }
+                    "GET" if !primed => {
+                        // Cold CDN BYPASS: return 200 OK claiming a 2 GiB body and write NO body
+                        // bytes (only headers). If the client tried to drain the body, it would
+                        // stall or fail; dropping the response closes the socket immediately.
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Length: {fake_total_size}\r\n\
+                             Connection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    "GET" => {
+                        assert!(range_seen, "retried GET must still send Range header");
+                        let end = offset + target_payload.len() as u64 - 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Range: bytes {offset}-{end}/{fake_total_size}\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            target_payload.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(target_payload);
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }
+        });
+
+        let agent = build_http_agent(Duration::from_secs(5));
+        let url = format!("http://{addr}/pack/image_body.bin?v=cold");
+        let mut out = Vec::new();
+        fetch_range_with_retry(
+            &agent,
+            &url,
+            offset,
+            target_payload.len(),
+            fake_total_size,
+            &mut out,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out, target_payload);
+        server.join().unwrap();
+        assert_eq!(*methods.lock().unwrap(), vec!["GET", "HEAD", "GET"]);
+
+        // Second check: if the server keeps returning 200 OK even after HEAD, fail cleanly
+        // without trying to read the 200 body.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let methods2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bg_methods2 = Arc::clone(&methods2);
+        let server2 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let method = req_line.split_whitespace().next().unwrap_or("").to_owned();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                bg_methods2.lock().unwrap().push(method);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {fake_total_size}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+            }
+        });
+
+        let url2 = format!("http://{addr2}/pack/image_body.bin?v=broken");
+        let err = fetch_range_with_retry(&agent, &url2, 0, 64, fake_total_size, &mut out, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("200 OK"),
+            "expected clear 200 OK error, got: {err}"
+        );
+        server2.join().unwrap();
+        assert_eq!(*methods2.lock().unwrap(), vec!["GET", "HEAD", "GET"]);
+    }
+
+    #[test]
+    fn large_archive_primes_with_single_head_before_first_range() {
+        let seed = "LargeWarmupSeed";
+        let entry1 = b"PSB\0first_large_archive_entry";
+        let entry2 = b"PSB\0second_large_archive_entry";
+        let fake_body_size = 600 * 1024 * 1024u64; // 600 MiB (>= 256 MiB warmup threshold)
+
+        let info = build_minimal_info_psb(
+            &[
+                ("a.m", 0, entry1.len() as u64),
+                ("b.m", 1024, entry2.len() as u64),
+            ],
+            ".psb.m",
+        );
+        let manifest = format!(
+            r#"{{
+                "version": "warmup000001",
+                "seed": "{seed}",
+                "archives": {{
+                    "image": {{
+                        "info": "image_info.psb.m",
+                        "body": "image_body.bin",
+                        "info_size": {},
+                        "body_size": {fake_body_size},
+                        "sha256": "big_sha"
+                    }}
+                }},
+                "movies": {{}}
+            }}"#,
+            info.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bg_body_methods = Arc::clone(&body_methods);
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while !bg_stop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let full_path = parts.next().unwrap_or("/").to_owned();
+                let route = full_path
+                    .split_once('?')
+                    .map_or(full_path.as_str(), |(p, _)| p);
+                let mut range_start = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                        && let Some((s, _)) = spec.split_once('-')
+                    {
+                        range_start = s.parse::<u64>().ok();
+                    }
+                }
+
+                match route {
+                    "/pack/manifest.json" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            manifest.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(manifest.as_bytes());
+                    }
+                    "/pack/image_info.psb.m" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            info.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&info);
+                    }
+                    "/pack/image_body.bin" => {
+                        bg_body_methods.lock().unwrap().push(method.clone());
+                        if method == "HEAD" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {fake_body_size}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                        } else {
+                            let (off, payload): (u64, &[u8]) = match range_start {
+                                Some(0) => (0, entry1),
+                                Some(1024) => (1024, entry2),
+                                other => panic!("unexpected range_start: {other:?}"),
+                            };
+                            let end = off + payload.len() as u64 - 1;
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {off}-{end}/{fake_body_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(payload);
+                        }
+                    }
+                    _ => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("sgre-http-warmup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let base_url = format!("http://{addr}/pack/");
+        let client = HttpPackClient::connect_default(&base_url, cache_dir.clone()).unwrap();
+        let mut vfs = Vfs::new(Box::new(HttpRangeArchiveProvider::new(client)), seed);
+        vfs.mount_archive("image/", "image_info.psb.m", "image_body.bin", 1)
+            .unwrap();
+
+        assert_eq!(vfs.read_file("image/a.m").unwrap().as_ref(), entry1);
+        assert_eq!(vfs.read_file("image/b.m").unwrap().as_ref(), entry2);
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        // Exactly one HEAD before the first Range GET, then direct Range GET for the second entry.
+        assert_eq!(*body_methods.lock().unwrap(), vec!["HEAD", "GET", "GET"]);
     }
 }
