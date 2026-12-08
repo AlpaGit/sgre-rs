@@ -24,8 +24,10 @@ pub use crate::save_store::{
     SAVE_EXPORT_FORMAT, SaveImportError, SaveOp, SharedWebSaveStore, WebSaveStore,
 };
 pub use crate::seed::{
-    ByteSliceSpec, DEFAULT_STREAM_CHUNK_BYTES, MAX_SLICE_BYTES, SeedError,
-    extract_seed_from_exe_bytes, normalize_web_data_path,
+    ByteSliceSpec, DEFAULT_STREAM_CHUNK_BYTES, HttpRangeDecision, LARGE_HTTP_200_REJECT_BYTES,
+    LARGE_HTTP_RANGE_PRIME_BYTES, MAX_SLICE_BYTES, SeedError, classify_http_range_response,
+    extract_seed_from_exe_bytes, normalize_web_data_path, parse_content_range_bounds,
+    should_prime_http_range,
 };
 pub use crate::video::{
     MovieDirective, MovieTracker, decrypt_mkv_chunk_in_place, derive_mkv_key_bytes,

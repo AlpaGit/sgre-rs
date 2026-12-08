@@ -609,8 +609,12 @@ fn build_archive_provider(
         let meta = pair.get(1);
         let url_val = Reflect::get(&meta, &JsValue::from_str("url"))?;
         let size_val = Reflect::get(&meta, &JsValue::from_str("size"))?;
+        let primed = Reflect::get(&meta, &JsValue::from_str("primed"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if let (Some(url), Some(size)) = (url_val.as_string(), size_val.as_f64()) {
-            provider.insert_http_range(&path, url, size.max(0.0) as u64);
+            provider.insert_http_range(&path, url, size.max(0.0) as u64, primed);
         }
     }
 

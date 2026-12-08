@@ -10,8 +10,10 @@
 //!   `responseType = "arraybuffer"`) inside the dedicated Web Worker (standard in Workers,
 //!   backed by the browser HTTP cache with versioned URLs).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use js_sys::{ArrayBuffer, Uint8Array};
@@ -19,7 +21,10 @@ use m2_archive::{ArchiveIndex, MAGIC_MDF, MAGIC_MZS, MzsDecoder};
 use m2_host::{ArchiveProvider, HostError, MountedArchiveSource, ReadSeek, Result as HostResult};
 use web_sys::{File, FileReaderSync, XmlHttpRequest, XmlHttpRequestResponseType};
 
-use crate::seed::{ByteSliceSpec, normalize_web_data_path};
+use crate::seed::{
+    ByteSliceSpec, HttpRangeDecision, classify_http_range_response, normalize_web_data_path,
+    should_prime_http_range,
+};
 
 /// Window size (64 KiB) for sequential `ReadSeek` over loose local or HTTP files.
 const STREAM_WINDOW_BYTES: usize = 64 * 1024;
@@ -34,7 +39,12 @@ pub enum WebBacking {
     /// Local user-selected `File` handle read by exact byte slices via `FileReaderSync`.
     LocalFile { file: File, size: u64 },
     /// Remote same-origin or CORS pack file read on demand via HTTP `Range: bytes=start-end`.
-    HttpRange { url: String, size: u64 },
+    /// `primed` tracks whether a zero-body `HEAD` request has already warmed CDN edge caches.
+    HttpRange {
+        url: String,
+        size: u64,
+        primed: Rc<Cell<bool>>,
+    },
 }
 
 impl WebBacking {
@@ -111,12 +121,35 @@ impl WebBacking {
                 }
                 Ok(())
             }
-            Self::HttpRange { url, .. } => read_http_range_into(url, spec, dst),
+            Self::HttpRange { url, size, primed } => {
+                if !primed.get() && should_prime_http_range(*size) {
+                    let _ = send_http_head(url);
+                    primed.set(true);
+                }
+                read_http_range_into(url, *size, spec, primed, dst)
+            }
         }
     }
 }
 
-fn read_http_range_into(url: &str, spec: ByteSliceSpec, dst: &mut Vec<u8>) -> io::Result<()> {
+fn send_http_head(url: &str) -> io::Result<u16> {
+    let xhr = XmlHttpRequest::new()
+        .map_err(|e| io::Error::other(format!("XmlHttpRequest::new failed: {e:?}")))?;
+    xhr.open_with_async("HEAD", url, false)
+        .map_err(|e| io::Error::other(format!("XHR HEAD open({url}) failed: {e:?}")))?;
+    xhr.send()
+        .map_err(|e| io::Error::other(format!("XHR HEAD send({url}) failed: {e:?}")))?;
+    xhr.status()
+        .map_err(|e| io::Error::other(format!("XHR HEAD status failed: {e:?}")))
+}
+
+fn read_http_range_into(
+    url: &str,
+    total_size: u64,
+    spec: ByteSliceSpec,
+    primed: &Cell<bool>,
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
     let Some(range_header) = spec.http_range_header() else {
         dst.clear();
         return Ok(());
@@ -124,58 +157,88 @@ fn read_http_range_into(url: &str, spec: ByteSliceSpec, dst: &mut Vec<u8>) -> io
     let len = usize::try_from(spec.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "slice exceeds usize"))?;
 
-    let xhr = XmlHttpRequest::new()
-        .map_err(|e| io::Error::other(format!("XmlHttpRequest::new failed: {e:?}")))?;
-    xhr.open_with_async("GET", url, false)
-        .map_err(|e| io::Error::other(format!("XHR open({url}) failed: {e:?}")))?;
-    xhr.set_response_type(XmlHttpRequestResponseType::Arraybuffer);
-    xhr.set_request_header("Range", &range_header)
-        .map_err(|e| io::Error::other(format!("XHR set Range header failed: {e:?}")))?;
-    xhr.send()
-        .map_err(|e| io::Error::other(format!("XHR send({url}) failed: {e:?}")))?;
+    for attempt in 0u8..2 {
+        let xhr = XmlHttpRequest::new()
+            .map_err(|e| io::Error::other(format!("XmlHttpRequest::new failed: {e:?}")))?;
+        xhr.open_with_async("GET", url, false)
+            .map_err(|e| io::Error::other(format!("XHR open({url}) failed: {e:?}")))?;
+        xhr.set_response_type(XmlHttpRequestResponseType::Arraybuffer);
+        xhr.set_request_header("Range", &range_header)
+            .map_err(|e| io::Error::other(format!("XHR set Range header failed: {e:?}")))?;
+        xhr.send()
+            .map_err(|e| io::Error::other(format!("XHR send({url}) failed: {e:?}")))?;
 
-    let status = xhr
-        .status()
-        .map_err(|e| io::Error::other(format!("XHR status failed: {e:?}")))?;
-    if status != 206 && status != 200 {
-        return Err(io::Error::other(format!(
-            "HTTP range request for '{url}' ({range_header}) returned status {status}"
-        )));
+        let status = xhr
+            .status()
+            .map_err(|e| io::Error::other(format!("XHR status failed: {e:?}")))?;
+        let content_range = xhr.get_response_header("Content-Range").ok().flatten();
+
+        match classify_http_range_response(
+            status,
+            content_range.as_deref(),
+            spec,
+            total_size,
+            attempt > 0,
+        ) {
+            HttpRangeDecision::AcceptPartial => {
+                let resp = xhr
+                    .response()
+                    .map_err(|e| io::Error::other(format!("XHR response failed: {e:?}")))?;
+                let ab = ArrayBuffer::from(resp);
+                let view = Uint8Array::new(&ab);
+                let got = view.byte_length() as usize;
+                if got < len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("HTTP 206 short read for '{url}': expected {len}, got {got}"),
+                    ));
+                }
+                dst.resize(len, 0);
+                if got == len {
+                    view.copy_to(dst);
+                } else {
+                    view.subarray(0, len as u32).copy_to(dst);
+                }
+                return Ok(());
+            }
+            HttpRangeDecision::AcceptFullFallback => {
+                // Acceptable only for small files (<= 16 MiB) or full-file requests.
+                let resp = xhr
+                    .response()
+                    .map_err(|e| io::Error::other(format!("XHR response failed: {e:?}")))?;
+                let ab = ArrayBuffer::from(resp);
+                let view = Uint8Array::new(&ab);
+                let got = view.byte_length() as usize;
+                let start = usize::try_from(spec.start).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds usize")
+                })?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
+                if end > got {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                dst.resize(len, 0);
+                view.subarray(start as u32, end as u32).copy_to(dst);
+                return Ok(());
+            }
+            HttpRangeDecision::RetryAfterHead => {
+                // Cold CDN edge returned 200 OK instead of 206 Partial Content for a large
+                // archive: do not consume the body; prime with HEAD and retry Range once.
+                let _ = send_http_head(url);
+                primed.set(true);
+            }
+            HttpRangeDecision::Reject(reason) => {
+                return Err(io::Error::other(format!(
+                    "HTTP range request for '{url}' ({range_header}, status={status}): {reason}"
+                )));
+            }
+        }
     }
 
-    let resp = xhr
-        .response()
-        .map_err(|e| io::Error::other(format!("XHR response failed: {e:?}")))?;
-    let ab = ArrayBuffer::from(resp);
-    let view = Uint8Array::new(&ab);
-    let got = view.byte_length() as usize;
-
-    dst.resize(len, 0);
-    if status == 206 {
-        if got < len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("HTTP 206 short read for '{url}': expected {len}, got {got}"),
-            ));
-        }
-        if got == len {
-            view.copy_to(dst);
-        } else {
-            view.subarray(0, len as u32).copy_to(dst);
-        }
-    } else {
-        // Server ignored Range and returned 200 OK with full payload (acceptable for small files).
-        let start = usize::try_from(spec.start)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds usize"))?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
-        if end > got {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        view.subarray(start as u32, end as u32).copy_to(dst);
-    }
-    Ok(())
+    Err(io::Error::other(format!(
+        "HTTP range request for '{url}' ({range_header}) failed after retry"
+    )))
 }
 
 /// On-demand archive source that reads each entry in a single slice/range operation without ever
@@ -344,10 +407,14 @@ impl WebArchiveProvider {
     }
 
     /// Registers a remote HTTP pack file for on-demand `Range: bytes=start-end` streaming.
-    pub fn insert_http_range(&mut self, rel_path: &str, url: String, size: u64) {
+    pub fn insert_http_range(&mut self, rel_path: &str, url: String, size: u64, primed: bool) {
         self.entries.insert(
             normalize_web_data_path(rel_path),
-            WebBacking::HttpRange { url, size },
+            WebBacking::HttpRange {
+                url,
+                size,
+                primed: Rc::new(Cell::new(primed)),
+            },
         );
     }
 

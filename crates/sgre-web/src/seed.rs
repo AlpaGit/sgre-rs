@@ -11,6 +11,15 @@ pub const MAX_SLICE_BYTES: u64 = 256 * 1024 * 1024;
 /// Default chunk size (4 MiB) used for streaming WebM decryption outside WASM linear memory.
 pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
+/// Size threshold (256 MiB) at or above which an HTTP Range archive is primed with a zero-body
+/// `HEAD` request before its first `Range` request so cold CDN edges establish `BYPASS` and
+/// return `206 Partial Content` instead of streaming a multi-gigabyte `200 OK`.
+pub const LARGE_HTTP_RANGE_PRIME_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Size threshold (16 MiB) above which a `200 OK` response to a partial HTTP `Range` request is
+/// rejected (after at most one `HEAD` + retry) rather than consuming the full archive body.
+pub const LARGE_HTTP_200_REJECT_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Errors returned while locating the decryption seed or planning archive byte-range reads.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SeedError {
@@ -180,6 +189,91 @@ pub fn normalize_web_data_path(raw: &str) -> String {
     }
 }
 
+/// Returns `true` if a remote HTTP archive of `total_size` bytes should be primed with a `HEAD`
+/// request before issuing its first `Range` read.
+#[inline]
+pub const fn should_prime_http_range(total_size: u64) -> bool {
+    total_size >= LARGE_HTTP_RANGE_PRIME_BYTES
+}
+
+/// Decision computed from an HTTP response to a `Range: bytes=start-end` archive slice request.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum HttpRangeDecision {
+    /// `206 Partial Content` matching the requested slice.
+    AcceptPartial,
+    /// `200 OK` acceptable because the archive is small or the request covers the full file.
+    AcceptFullFallback,
+    /// `200 OK` returned for a partial slice of a large archive on the first attempt: issue a
+    /// `HEAD` request to prime the CDN edge and retry the `Range` request once.
+    RetryAfterHead,
+    /// Unrecoverable HTTP range violation or error status.
+    Reject(&'static str),
+}
+
+/// Parses an RFC 9110 `Content-Range` byte-range header (`"bytes <start>-<end>/<total|*>"`),
+/// returning `(start, end_inclusive)`.
+pub fn parse_content_range_bounds(header: &str) -> Option<(u64, u64)> {
+    let trimmed = header.trim();
+    let rest = trimmed.get(..6)?;
+    if !rest.eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let range_and_total = trimmed[6..].trim();
+    let (range_part, _total_part) = range_and_total.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Classifies an HTTP status and optional `Content-Range` header for a requested `ByteSliceSpec`.
+pub fn classify_http_range_response(
+    status: u16,
+    content_range: Option<&str>,
+    spec: ByteSliceSpec,
+    total_size: u64,
+    already_retried: bool,
+) -> HttpRangeDecision {
+    if spec.is_empty() {
+        return HttpRangeDecision::AcceptPartial;
+    }
+    match status {
+        206 => {
+            if let Some(hdr) = content_range {
+                match parse_content_range_bounds(hdr) {
+                    Some((start, end_inclusive))
+                        if start == spec.start && end_inclusive >= spec.end_exclusive - 1 => {}
+                    _ => {
+                        return HttpRangeDecision::Reject(
+                            "HTTP 206 Content-Range does not match requested byte slice",
+                        );
+                    }
+                }
+            }
+            HttpRangeDecision::AcceptPartial
+        }
+        200 => {
+            let is_large_partial =
+                total_size > spec.len() && total_size > LARGE_HTTP_200_REJECT_BYTES;
+            if is_large_partial {
+                if already_retried {
+                    HttpRangeDecision::Reject(
+                        "server ignored Range and returned 200 OK for a large archive after HEAD retry",
+                    )
+                } else {
+                    HttpRangeDecision::RetryAfterHead
+                }
+            } else {
+                HttpRangeDecision::AcceptFullFallback
+            }
+        }
+        _ => HttpRangeDecision::Reject("unexpected HTTP status for Range request"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +368,69 @@ mod tests {
         assert_eq!(
             normalize_web_data_path("/proton//voice_info.psb.m"),
             "proton/voice_info.psb.m"
+        );
+    }
+
+    #[test]
+    fn http_range_priming_and_200_guard_work() {
+        assert!(!should_prime_http_range(91_942_866)); // font_body.bin (~92 MB)
+        assert!(should_prime_http_range(LARGE_HTTP_RANGE_PRIME_BYTES));
+        assert!(should_prime_http_range(2_256_039_796)); // image_body.bin (2.26 GB)
+
+        assert_eq!(
+            parse_content_range_bounds("bytes 100-199/2256039796"),
+            Some((100, 199))
+        );
+        assert_eq!(parse_content_range_bounds("bytes 0-511/*"), Some((0, 511)));
+        assert_eq!(parse_content_range_bounds("bytes 200-100/500"), None);
+        assert_eq!(parse_content_range_bounds("items 0-10/20"), None);
+
+        let big_total = 2_256_039_796u64;
+        let slice = ByteSliceSpec::checked(1024, 4096, big_total).expect("valid slice");
+
+        // 206 with matching Content-Range (or absent under CORS) succeeds.
+        assert_eq!(
+            classify_http_range_response(
+                206,
+                Some("bytes 1024-5119/2256039796"),
+                slice,
+                big_total,
+                false
+            ),
+            HttpRangeDecision::AcceptPartial
+        );
+        assert_eq!(
+            classify_http_range_response(206, None, slice, big_total, false),
+            HttpRangeDecision::AcceptPartial
+        );
+        // 206 with mismatched Content-Range is rejected.
+        assert!(matches!(
+            classify_http_range_response(
+                206,
+                Some("bytes 0-4095/2256039796"),
+                slice,
+                big_total,
+                false
+            ),
+            HttpRangeDecision::Reject(_)
+        ));
+
+        // 200 OK on a large archive triggers HEAD + retry once, then rejects.
+        assert_eq!(
+            classify_http_range_response(200, None, slice, big_total, false),
+            HttpRangeDecision::RetryAfterHead
+        );
+        assert!(matches!(
+            classify_http_range_response(200, None, slice, big_total, true),
+            HttpRangeDecision::Reject(_)
+        ));
+
+        // 200 OK on a small file (<= 16 MiB) is allowed as fallback.
+        let small_total = 2 * 1024 * 1024u64;
+        let small_slice = ByteSliceSpec::checked(0, 4096, small_total).expect("valid small slice");
+        assert_eq!(
+            classify_http_range_response(200, None, small_slice, small_total, false),
+            HttpRangeDecision::AcceptFullFallback
         );
     }
 }

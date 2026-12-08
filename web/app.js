@@ -15,6 +15,7 @@ const LS_SAVE_KEY = "sgre-web-saves-v1-fallback";
 const LS_PREFS_KEY = "sgre-web-prefs-v1";
 const PACK_CACHE_NAME = "sgre-pack-v1";
 const PRELOAD_BODY_MAX_BYTES = 32 * 1024 * 1024; // Preload <= 32 MiB archives (script, config, scenario)
+const LARGE_ARCHIVE_PRIME_BYTES = 256 * 1024 * 1024; // Prime >= 256 MiB archives with HEAD before Range
 const UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 const VIDEO_CAPTURE_MAX_W = 1280;
 const VIDEO_CAPTURE_MAX_H = 720;
@@ -1056,9 +1057,25 @@ async function prepareStreamingSession() {
       toFetch.push({ key: bodyNorm, url: bodyUrl });
     } else {
       // Large archives (image, motion, font, proton/sound, proton/voice): HTTP Range 206 on demand!
-      httpRanges.set(bodyNorm, { url: bodyUrl, size: bodySize });
+      httpRanges.set(bodyNorm, { url: bodyUrl, size: bodySize, primed: false });
     }
   }
+
+  // Prime large (>= 256 MiB) remote archives in parallel with zero-body HEAD requests so cold CDN
+  // edges record BYPASS and serve 206 Partial Content from the very first Range request.
+  const primePromise = Promise.allSettled(
+    Array.from(httpRanges.values())
+      .filter((meta) => meta.size >= LARGE_ARCHIVE_PRIME_BYTES)
+      .map(async (meta) => {
+        const resp = await fetch(meta.url, {
+          method: "HEAD",
+          mode: isCrossOriginUrl(meta.url) ? "cors" : "same-origin",
+        });
+        if (resp.ok) {
+          meta.primed = true;
+        }
+      })
+  );
 
   let done = 0;
   const total = Math.max(toFetch.length, 1);
@@ -1069,6 +1086,7 @@ async function prepareStreamingSession() {
     done += 1;
   }
 
+  await primePromise;
   pruneStalePackCache(cacheObj, activeUrls);
 
   return {
