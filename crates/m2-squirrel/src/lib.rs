@@ -22,6 +22,6 @@ pub use object::{
     SqGenerator, SqInstance, Table, TableRef, WeakRefValue,
 };
 pub use value::{TableKey, Value};
-pub use vm::{ExecOutcome, GeneratorStep, Vm};
+pub use vm::{ExecOutcome, GeneratorStep, ThreadState, Vm};
 
 pub mod value;

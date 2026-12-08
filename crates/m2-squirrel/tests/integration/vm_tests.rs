@@ -1238,3 +1238,101 @@ fn stdlib_format_string_array_math_and_bindenv() {
     let out = vm.call_method(&bound, "acall", &[call_args]).unwrap();
     assert_eq!(out.as_int(), Some(555));
 }
+
+#[test]
+fn sgre_regressions_exist_metamethod_thread_state_and_regexp() {
+    let mut vm = Vm::new();
+    let root = Value::Table(vm.root_table());
+
+    // 1. M2LIB `_exist` metamethod (`OP_EXISTS`, verified at `0x140251be0`).
+    let cls = NativeClassBuilder::new()
+        .method("_exist", |vm, args| {
+            let key = args.get(vm, 0).and_then(Value::as_str).unwrap_or("");
+            Ok(Value::Bool(key == "present"))
+        })
+        .build();
+    let inst = Value::Instance(m2_squirrel::SqClass::create_instance(&cls));
+    vm.set_global("OBJ", inst);
+
+    let mut b = ProtoBuilder::new("exist_mm").stack(8);
+    let k_obj = b.lit_str("OBJ");
+    let k_present = b.lit_str("present");
+    let k_missing = b.lit_str("missing");
+    b.emit(Opcode::GetK, 1, k_obj, 0, 0);
+    b.emit(Opcode::Load, 2, k_present, 0, 0);
+    b.emit(Opcode::Exists, 3, 1, 2, 0);
+    b.emit(Opcode::Load, 2, k_missing, 0, 0);
+    b.emit(Opcode::Exists, 4, 1, 2, 0);
+    b.emit(Opcode::NewArray, 5, 0, 0, 0);
+    b.emit(Opcode::AppendArray, 5, 3, 0, 0);
+    b.emit(Opcode::AppendArray, 5, 4, 0, 0);
+    b.emit(Opcode::Return, 1, 5, 0, 0);
+    let res = vm.run_proto(b.build()).expect("run exist_mm");
+    let arr = res.as_array().unwrap().borrow();
+    assert_eq!(arr[0].as_bool(), Some(true));
+    assert_eq!(arr[1].as_bool(), Some(false));
+
+    // 2. `ThreadState` O(1) swap allows two independent suspended coroutines on one VM.
+    vm.register_fn("pause_here", |vm, args| {
+        let tag = args.get_or_null(vm, 0).clone();
+        vm.suspend(tag)?;
+        Ok(Value::Null)
+    });
+    let make_coro = |tag: i32| {
+        let mut p = ProtoBuilder::new("coro").stack(6);
+        let k_pause = p.lit_str("pause_here");
+        p.emit(Opcode::PrepCallK, 1, k_pause, 0, 2);
+        p.emit(Opcode::LoadInt, 3, tag, 0, 0);
+        p.emit(Opcode::Call, 4, 1, 2, 2);
+        p.emit(Opcode::LoadInt, 5, tag, 0, 0);
+        p.emit(Opcode::Arith, 4, 5, 4, b'+');
+        p.emit(Opcode::Return, 1, 4, 0, 0);
+        Value::Closure(m2_squirrel::Closure::new_root(
+            p.build(),
+            Some(vm.root_table()),
+        ))
+    };
+    let c1 = make_coro(10);
+    let c2 = make_coro(20);
+    let mut t1 = m2_squirrel::ThreadState::new();
+    let mut t2 = m2_squirrel::ThreadState::new();
+    let o1 = vm
+        .with_thread_state(&mut t1, |vm| vm.call_suspendable(&c1, root.clone(), &[]))
+        .unwrap();
+    let o2 = vm
+        .with_thread_state(&mut t2, |vm| vm.call_suspendable(&c2, root.clone(), &[]))
+        .unwrap();
+    assert!(matches!(o1, ExecOutcome::Suspended(Value::Int(10))));
+    assert!(matches!(o2, ExecOutcome::Suspended(Value::Int(20))));
+    let r2 = vm
+        .with_thread_state(&mut t2, |vm| vm.wakeup(Value::Int(5)))
+        .unwrap();
+    let r1 = vm
+        .with_thread_state(&mut t1, |vm| vm.wakeup(Value::Int(3)))
+        .unwrap();
+    assert!(matches!(r2, ExecOutcome::Returned(Value::Int(25))));
+    assert!(matches!(r1, ExecOutcome::Returned(Value::Int(13))));
+
+    // 3. `regexp` stdlib (`match`, `search`, `capture`).
+    let re_fn = vm.get_global("regexp").expect("regexp global");
+    let re = vm
+        .call_value(&re_fn, root, &[Value::string(r"^([a-z]+)_(\d+)$")])
+        .unwrap();
+    assert_eq!(
+        vm.call_method(&re, "match", &[Value::string("resg_01")])
+            .unwrap()
+            .as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        vm.call_method(&re, "match", &[Value::string("12345")])
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+    let caps = vm
+        .call_method(&re, "capture", &[Value::string("resg_01")])
+        .unwrap();
+    let caps_arr = caps.as_array().expect("capture array").borrow();
+    assert_eq!(caps_arr.len(), 3);
+}

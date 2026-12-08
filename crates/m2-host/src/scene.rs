@@ -1,0 +1,589 @@
+//! Headless M2LIB scene graph, audio/video/text trackers, and input state.
+//!
+//! All native M2LIB visual, motion, E-mote, text, sound, and movie classes mutate this shared
+//! [`SceneGraph`], exposing a clean, GPU-independent [`SceneSnapshot`] for tests and future
+//! `wgpu` rendering frontends.
+
+use std::collections::{BTreeMap, HashMap};
+
+/// Verified M2LIB `Input` / `KEY` bitmask constants (`sgre_steam.exe` `0x140240be0`).
+pub mod key {
+    pub const A: u32 = 0x0000_0001;
+    pub const B: u32 = 0x0000_0002;
+    pub const SELECT: u32 = 0x0000_0004;
+    pub const START: u32 = 0x0000_0008;
+    pub const RIGHT: u32 = 0x0000_0010;
+    pub const LEFT: u32 = 0x0000_0020;
+    pub const UP: u32 = 0x0000_0040;
+    pub const DOWN: u32 = 0x0000_0080;
+    pub const R: u32 = 0x0000_0100;
+    pub const L: u32 = 0x0000_0200;
+    pub const X: u32 = 0x0000_0400;
+    pub const Y: u32 = 0x0000_0800;
+    pub const TOUCH: u32 = 0x0000_1000;
+    pub const HOME: u32 = 0x0000_2000;
+    pub const C: u32 = 0x0000_4000;
+    pub const Z: u32 = 0x0000_8000;
+    pub const L2: u32 = 0x0001_0000;
+    pub const R2: u32 = 0x0002_0000;
+    pub const L3: u32 = 0x0004_0000;
+    pub const R3: u32 = 0x0008_0000;
+    pub const BACK: u32 = 0x0010_0000;
+    pub const R_RIGHT: u32 = 0x0020_0000;
+    pub const R_LEFT: u32 = 0x0040_0000;
+    pub const R_UP: u32 = 0x0080_0000;
+    pub const R_DOWN: u32 = 0x0100_0000;
+    pub const DIRECTION: u32 = 0x0000_00F0;
+    pub const R_DIRECTION: u32 = 0x01E0_0000;
+    pub const BUTTON: u32 = 0x1E1F_FF0F;
+    pub const ALL: u32 = 0x1FFF_FFFF;
+}
+
+/// Per-frame user input injected into [`crate::Host::step`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameInput {
+    /// Held digital key bitmask using [`key`] constants.
+    pub keys: u32,
+    /// Left analog stick X in `-1.0..=1.0`.
+    pub stick_x: f32,
+    /// Left analog stick Y in `-1.0..=1.0`.
+    pub stick_y: f32,
+    /// Right analog stick X in `-1.0..=1.0`.
+    pub rstick_x: f32,
+    /// Right analog stick Y in `-1.0..=1.0`.
+    pub rstick_y: f32,
+    /// Mouse X coordinate in screen pixels.
+    pub mouse_x: f32,
+    /// Mouse Y coordinate in screen pixels.
+    pub mouse_y: f32,
+    /// Mouse buttons bitmask (bit 0 = left, bit 1 = right, bit 2 = middle).
+    pub mouse_buttons: u32,
+    /// Mouse wheel delta for this frame.
+    pub mouse_wheel: f32,
+    /// Optional touch point `(x, y)` in screen pixels.
+    pub touch: Option<(f32, f32)>,
+}
+
+/// Stateful edge-detecting input tracker updated once per frame.
+#[derive(Debug, Clone, Default)]
+pub struct InputRuntime {
+    pub cur: FrameInput,
+    pub prev_keys: u32,
+    pub prev_mouse_buttons: u32,
+    pub prev_mouse_x: f32,
+    pub prev_mouse_y: f32,
+    pub connected: bool,
+    pub controller_type: i32,
+    pub transfer_analog_to_digital: bool,
+    pub transfer_right_analog_to_digital: bool,
+    pub analog_press_sensitivity: f32,
+    pub analog_dead_zone: f32,
+    pub touch_enabled: bool,
+}
+
+impl InputRuntime {
+    pub fn new() -> Self {
+        Self {
+            connected: true,
+            controller_type: 0, // XBOX
+            analog_press_sensitivity: 0.5,
+            analog_dead_zone: 0.2,
+            touch_enabled: true,
+            ..Self::default()
+        }
+    }
+
+    /// Advances input state with a new frame snapshot, updating rising/falling edges.
+    pub fn update(&mut self, next: FrameInput) {
+        self.prev_keys = self.cur.keys;
+        self.prev_mouse_buttons = self.cur.mouse_buttons;
+        self.prev_mouse_x = self.cur.mouse_x;
+        self.prev_mouse_y = self.cur.mouse_y;
+        self.cur = next;
+    }
+
+    #[inline]
+    pub fn keys_held(&self) -> u32 {
+        self.cur.keys
+    }
+
+    #[inline]
+    pub fn keys_pressed(&self) -> u32 {
+        self.cur.keys & !self.prev_keys
+    }
+
+    #[inline]
+    pub fn keys_released(&self) -> u32 {
+        !self.cur.keys & self.prev_keys
+    }
+
+    #[inline]
+    pub fn mouse_pressed(&self) -> u32 {
+        self.cur.mouse_buttons & !self.prev_mouse_buttons
+    }
+
+    #[inline]
+    pub fn mouse_released(&self) -> u32 {
+        !self.cur.mouse_buttons & self.prev_mouse_buttons
+    }
+}
+
+/// Kind of visual node recorded in the headless [`SceneGraph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerKind {
+    Screen,
+    Layer,
+    LayerView,
+    LayerFolder,
+    LayerProxy,
+    Picture,
+    LayerPicture,
+    LayerRaster,
+    RawTex,
+    LayerRawTex,
+    FillRect,
+    Captured,
+    LayerCaptured,
+    DrawObject,
+}
+
+/// A visual layer/drawable node tracked in the headless [`SceneGraph`].
+#[derive(Debug, Clone)]
+pub struct LayerNode {
+    pub id: u64,
+    pub kind: LayerKind,
+    pub owner_id: Option<u64>,
+    pub priority: i32,
+    pub visible: bool,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub angle_deg: f32,
+    pub opacity: f32,
+    pub color: u32,
+    pub resource_path: Option<String>,
+}
+
+/// Metadata extracted from a real M2LIB `motion/*.psb` PSB file.
+#[derive(Debug, Clone, Default)]
+pub struct MotionResourceMeta {
+    pub path: String,
+    pub chara_names: Vec<String>,
+    /// Maps `chara_name` -> `(motion_name -> (last_time, loop_time, layer_names))`.
+    pub chara_motions: BTreeMap<String, BTreeMap<String, MotionClipMeta>>,
+    pub screen_width: u32,
+    pub screen_height: u32,
+}
+
+/// Per-layer metadata extracted from a motion PSB (`label`, `type`, `shape`, initial rect).
+#[derive(Debug, Clone, Copy)]
+pub struct MotionLayerMeta {
+    /// M2LIB `MOTION.LAYER_TYPE_*` (`0` = OBJ, `1` = SHAPE, `2` = LAYOUT, `3` = MOTION, ...).
+    pub layer_type: i32,
+    /// M2LIB `MOTION.SHAPE_TYPE_*` (`0` = POINT, `1` = CIRCLE, `2` = RECT, `3` = QUAD).
+    pub shape_type: i32,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for MotionLayerMeta {
+    fn default() -> Self {
+        Self {
+            layer_type: 0,
+            shape_type: 2,
+            left: 0.0,
+            top: 0.0,
+            width: 1280.0,
+            height: 240.0,
+        }
+    }
+}
+
+/// Per-clip timing & layer metadata extracted from a motion PSB.
+#[derive(Debug, Clone, Default)]
+pub struct MotionClipMeta {
+    pub last_time: f32,
+    pub loop_time: f32,
+    pub layer_names: Vec<String>,
+    pub layers: BTreeMap<String, MotionLayerMeta>,
+}
+
+/// Live state of an M2LIB `Motion` instance.
+#[derive(Debug, Clone)]
+pub struct MotionNode {
+    pub id: u64,
+    pub layer_id: Option<u64>,
+    pub chara: String,
+    pub motion: String,
+    pub visible: bool,
+    pub playing: bool,
+    pub paused: bool,
+    pub tick_count: f32,
+    pub speed: f32,
+    pub last_time: f32,
+    pub loop_time: f32,
+    pub priority: i32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub zoom_x: f32,
+    pub zoom_y: f32,
+    pub angle_deg: f32,
+    pub opacity: f32,
+    pub variables: BTreeMap<String, f32>,
+    pub layer_names: Vec<String>,
+}
+
+/// Live state of an E-mote (`Emote`) rig instance.
+#[derive(Debug, Clone)]
+pub struct EmoteNode {
+    pub id: u64,
+    pub resource_path: String,
+    pub visible: bool,
+    pub playing: bool,
+    pub paused: bool,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub rot: f32,
+    pub speed: f32,
+    pub color: u32,
+    pub active_timelines: Vec<String>,
+    pub main_timelines: Vec<String>,
+    pub diff_timelines: Vec<String>,
+    pub variables: BTreeMap<String, f32>,
+}
+
+/// Live state of a `Console`, `TextRender`, or `Indicator` text node.
+#[derive(Debug, Clone)]
+pub struct TextNode {
+    pub id: u64,
+    pub kind: &'static str,
+    pub visible: bool,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub opacity: f32,
+    pub text: String,
+    pub running: bool,
+}
+
+/// Active voice/BGM/SE playback state recorded by `Sound`.
+#[derive(Debug, Clone)]
+pub struct SoundVoice {
+    pub handle: i32,
+    pub archive: String,
+    pub label: String,
+    pub group: i32,
+    pub volume: f32,
+    pub pitch: f32,
+    pub pan: f32,
+    pub playing: bool,
+    pub paused: bool,
+    pub looping: bool,
+}
+
+/// Logged sound command for inspection by tests and future audio backends.
+#[derive(Debug, Clone)]
+pub struct SoundCommand {
+    pub kind: &'static str,
+    pub handle: i32,
+    pub archive: String,
+    pub label: String,
+    pub volume: f32,
+    pub looping: bool,
+}
+
+/// Aggregated audio state recorded by `Sound`.
+#[derive(Debug, Clone)]
+pub struct SoundState {
+    pub next_handle: i32,
+    pub master_volume: f32,
+    pub muted: bool,
+    pub loaded_archives: BTreeMap<String, bool>,
+    pub group_volumes: BTreeMap<i32, f32>,
+    pub archive_volumes: BTreeMap<String, f32>,
+    pub voices: BTreeMap<i32, SoundVoice>,
+    pub command_log: Vec<SoundCommand>,
+}
+
+impl Default for SoundState {
+    fn default() -> Self {
+        Self {
+            next_handle: 1,
+            master_volume: 1.0,
+            muted: false,
+            loaded_archives: BTreeMap::new(),
+            group_volumes: BTreeMap::new(),
+            archive_volumes: BTreeMap::new(),
+            voices: BTreeMap::new(),
+            command_log: Vec::new(),
+        }
+    }
+}
+
+/// Live state of a `MovieDecoder` / `Movie` / `DrawMovie` / `LayerMovie` instance.
+#[derive(Debug, Clone)]
+pub struct MovieNode {
+    pub id: u64,
+    pub path: String,
+    pub playing: bool,
+    pub paused: bool,
+    pub looping: bool,
+    pub elapsed_ms: f64,
+    pub duration_ms: f64,
+    pub volume: f32,
+    pub width: u32,
+    pub height: u32,
+    pub use_alpha: bool,
+    pub visible: bool,
+    pub opacity: f32,
+}
+
+/// Discrete event emitted during [`crate::Host::boot`] or [`crate::Host::step`].
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    ArchiveMounted {
+        mount_path: String,
+        info_path: String,
+        entries: usize,
+    },
+    MotionPlayed {
+        id: u64,
+        chara: String,
+        motion: String,
+    },
+    EmoteLoaded {
+        id: u64,
+        path: String,
+    },
+    TextRendered {
+        id: u64,
+        kind: &'static str,
+        text: String,
+    },
+    SoundPlayed {
+        handle: i32,
+        archive: String,
+        label: String,
+        looping: bool,
+    },
+    MovieStarted {
+        id: u64,
+        path: String,
+    },
+    MovieFinished {
+        id: u64,
+        path: String,
+    },
+    ExitRequested,
+}
+
+/// Immutable snapshot of the headless scene, audio, video, and dialogue state.
+#[derive(Debug, Clone)]
+pub struct SceneSnapshot {
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    pub layers: Vec<LayerNode>,
+    pub motions: Vec<MotionNode>,
+    pub emotes: Vec<EmoteNode>,
+    pub text_nodes: Vec<TextNode>,
+    pub active_voices: Vec<SoundVoice>,
+    pub movies: Vec<MovieNode>,
+    pub dialogue_log: Vec<String>,
+    pub events: Vec<HostEvent>,
+    pub exit_requested: bool,
+}
+
+/// Mutable headless runtime state mutated by all M2LIB native classes.
+pub struct SceneGraph {
+    next_id: u64,
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    pub variable_frame: bool,
+    pub interval: i32,
+    pub fullscreen: bool,
+    pub scale_mode: i32,
+    pub mask_mode: i32,
+    pub language: String,
+    pub country: String,
+    pub steam_os: bool,
+    pub steam_deck: bool,
+    pub exit_requested: bool,
+    pub input: InputRuntime,
+    pub layers: BTreeMap<u64, LayerNode>,
+    /// Motion resource metadata registered per layer (`layer_id` -> `chara_name` -> meta).
+    pub layer_motion_resources: HashMap<u64, BTreeMap<String, MotionResourceMeta>>,
+    /// Global fallback motion resource registry by chara name.
+    pub global_motion_resources: BTreeMap<String, MotionResourceMeta>,
+    pub motions: BTreeMap<u64, MotionNode>,
+    pub emotes: BTreeMap<u64, EmoteNode>,
+    pub text_nodes: BTreeMap<u64, TextNode>,
+    pub sound: SoundState,
+    pub movies: BTreeMap<u64, MovieNode>,
+    pub dialogue_log: Vec<String>,
+    pub print_log: Vec<String>,
+    pub events: Vec<HostEvent>,
+    /// Default synthetic movie duration in ms when running headless (allows scripts to progress).
+    pub headless_movie_duration_ms: f64,
+}
+
+impl SceneGraph {
+    /// Creates a new headless scene graph at the given resolution (default `1920x1080`).
+    pub fn new(width: u32, height: u32, language: String, steam_os: bool) -> Self {
+        Self {
+            next_id: 1,
+            frame: 0,
+            width,
+            height,
+            variable_frame: true,
+            interval: 1,
+            fullscreen: false,
+            scale_mode: 0,
+            mask_mode: 0,
+            language,
+            country: String::from("US"),
+            steam_os,
+            steam_deck: false,
+            exit_requested: false,
+            input: InputRuntime::new(),
+            layers: BTreeMap::new(),
+            layer_motion_resources: HashMap::new(),
+            global_motion_resources: BTreeMap::new(),
+            motions: BTreeMap::new(),
+            emotes: BTreeMap::new(),
+            text_nodes: BTreeMap::new(),
+            sound: SoundState::default(),
+            movies: BTreeMap::new(),
+            dialogue_log: Vec::new(),
+            print_log: Vec::new(),
+            events: Vec::new(),
+            headless_movie_duration_ms: 100.0,
+        }
+    }
+
+    #[inline]
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Creates a new visual layer node and returns its unique ID.
+    pub fn create_layer(&mut self, kind: LayerKind, owner_id: Option<u64>) -> u64 {
+        let id = self.alloc_id();
+        self.layers.insert(
+            id,
+            LayerNode {
+                id,
+                kind,
+                owner_id,
+                priority: 0,
+                visible: true,
+                x: 0.0,
+                y: 0.0,
+                width: self.width as f32,
+                height: self.height as f32,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                angle_deg: 0.0,
+                opacity: 1.0,
+                color: 0xFFFF_FFFF,
+                resource_path: None,
+            },
+        );
+        id
+    }
+
+    /// Records a printed or rendered text fragment in the dialogue log if non-empty.
+    pub fn record_text(&mut self, id: u64, kind: &'static str, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.dialogue_log.push(trimmed.to_owned());
+            self.events.push(HostEvent::TextRendered {
+                id,
+                kind,
+                text: trimmed.to_owned(),
+            });
+        }
+    }
+
+    /// Advances all playing motions, movies, and text animations by one 60 Hz frame (`dt_ticks`, `dt_ms`).
+    pub fn advance_frame(&mut self, dt_ticks: f32, dt_ms: f64) {
+        self.frame += 1;
+
+        for motion in self.motions.values_mut() {
+            if motion.playing && !motion.paused {
+                motion.tick_count += dt_ticks * motion.speed;
+                if motion.loop_time >= 0.0 && motion.last_time > 0.0 {
+                    if motion.tick_count >= motion.last_time {
+                        let span = (motion.last_time - motion.loop_time).max(1.0);
+                        motion.tick_count =
+                            motion.loop_time + ((motion.tick_count - motion.loop_time) % span);
+                    }
+                } else if motion.last_time > 0.0 && motion.tick_count >= motion.last_time {
+                    motion.tick_count = motion.last_time;
+                    motion.playing = false;
+                } else if motion.last_time <= 0.0 && motion.tick_count >= 1.0 {
+                    // Unbound/stub motion finishes cleanly after 1 frame so wait loops advance.
+                    motion.playing = false;
+                }
+            }
+        }
+
+        let mut finished_movies = Vec::new();
+        for movie in self.movies.values_mut() {
+            if movie.playing && !movie.paused {
+                movie.elapsed_ms += dt_ms;
+                if movie.duration_ms > 0.0 && movie.elapsed_ms >= movie.duration_ms {
+                    if movie.looping {
+                        movie.elapsed_ms %= movie.duration_ms;
+                    } else {
+                        movie.elapsed_ms = movie.duration_ms;
+                        movie.playing = false;
+                        finished_movies.push((movie.id, movie.path.clone()));
+                    }
+                }
+            }
+        }
+        for (id, path) in finished_movies {
+            self.events.push(HostEvent::MovieFinished { id, path });
+        }
+
+        for tb in self.text_nodes.values_mut() {
+            tb.running = false;
+        }
+    }
+
+    /// Builds an immutable [`SceneSnapshot`] of the current state.
+    pub fn snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            frame: self.frame,
+            width: self.width,
+            height: self.height,
+            layers: self.layers.values().cloned().collect(),
+            motions: self.motions.values().cloned().collect(),
+            emotes: self.emotes.values().cloned().collect(),
+            text_nodes: self.text_nodes.values().cloned().collect(),
+            active_voices: self
+                .sound
+                .voices
+                .values()
+                .filter(|v| v.playing)
+                .cloned()
+                .collect(),
+            movies: self.movies.values().cloned().collect(),
+            dialogue_log: self.dialogue_log.clone(),
+            events: self.events.clone(),
+            exit_requested: self.exit_requested,
+        }
+    }
+}

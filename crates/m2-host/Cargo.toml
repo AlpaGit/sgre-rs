@@ -1,0 +1,13 @@
+[package]
+name = "m2-host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Portable M2LIB host runtime (VFS, PSB bridge, cooperative threads, saves, headless scene graph) for STEINS;GATE RE:BOOT"
+
+[dependencies]
+m2-archive = { path = "../m2-archive" }
+m2-squirrel = { path = "../m2-squirrel" }
+thiserror.workspace = true
+tracing.workspace = true
