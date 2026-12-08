@@ -19,6 +19,10 @@ const LARGE_ARCHIVE_PRIME_BYTES = 256 * 1024 * 1024; // Prime >= 256 MiB archive
 const UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 const VIDEO_CAPTURE_MAX_W = 1280;
 const VIDEO_CAPTURE_MAX_H = 720;
+const MAX_CANVAS_W = 2560;
+const MAX_CANVAS_H = 1440;
+const BOOT_GPU_TIMEOUT_MS = 10000;
+const BOOT_FALLBACK_TIMEOUT_MS = 15000;
 
 // ============================================================================
 // DOM elements
@@ -102,6 +106,12 @@ const state = {
   // Active session state
   worker: null,
   running: false,
+  booting: false,
+  bootStage: "",
+  bootPct: 92,
+  bootForceWebgl2: false,
+  bootWatchdogTimer: null,
+  bootSession: null,
   backendInfo: "",
   activeSeed: "",
   pendingRequests: new Map(),
@@ -400,6 +410,22 @@ function ensureWorker() {
   worker.onmessage = handleWorkerMessage;
   worker.onerror = (ev) => {
     const msg = ev.message || "Erreur inattendue dans le Web Worker";
+    if (state.booting) {
+      handleBootFailure(msg, false);
+      return;
+    }
+    if (state.running) {
+      teardownSession();
+    }
+    clearStatus();
+    showError(msg);
+  };
+  worker.onmessageerror = () => {
+    const msg = "Erreur de serialisation entre le thread principal et le Web Worker";
+    if (state.booting) {
+      handleBootFailure(msg, false);
+      return;
+    }
     if (state.running) {
       teardownSession();
     }
@@ -408,6 +434,37 @@ function ensureWorker() {
   };
   state.worker = worker;
   return worker;
+}
+
+function terminateWorker(reason = "Worker termine") {
+  if (state.worker) {
+    try {
+      state.worker.terminate();
+    } catch (_) {}
+    state.worker = null;
+  }
+  for (const [, entry] of state.pendingRequests) {
+    entry.reject(new Error(reason));
+  }
+  state.pendingRequests.clear();
+}
+
+function clearBootWatchdog() {
+  if (state.bootWatchdogTimer !== null) {
+    clearTimeout(state.bootWatchdogTimer);
+    state.bootWatchdogTimer = null;
+  }
+}
+
+function connectAudioWorkletToWorker(worker) {
+  if (!state.workletNode || !worker) return;
+  try {
+    const channel = new MessageChannel();
+    state.workletNode.port.postMessage({ type: "connect", port: channel.port1 }, [channel.port1]);
+    worker.postMessage({ type: "audio-port", port: channel.port2 }, [channel.port2]);
+  } catch (err) {
+    console.warn("[sgre-web] failed to attach AudioWorklet port to Worker:", err);
+  }
 }
 
 function workerRequest(payload, transfer = []) {
@@ -462,7 +519,24 @@ function handleWorkerMessage(ev) {
       rejectPending(msg.requestId, msg.message);
       break;
 
+    case "progress": {
+      if (state.booting) {
+        if (msg.stage) state.bootStage = msg.stage;
+        if (typeof msg.pct === "number") state.bootPct = msg.pct;
+        setStatus(msg.text || "Initialisation...", msg.pct);
+        // Once GPU init completes and we reach `script/main.nut` (98%), extend the watchdog
+        // so script/archive boot has a full 15s window without triggering the 10s GPU fallback.
+        if (msg.stage === "boot") {
+          armBootWatchdog(BOOT_FALLBACK_TIMEOUT_MS);
+        }
+      }
+      break;
+    }
+
     case "ready": {
+      clearBootWatchdog();
+      state.booting = false;
+      state.bootSession = null;
       state.running = true;
       state.backendInfo = msg.backendInfo || "GPU";
       clearStatus();
@@ -523,6 +597,10 @@ function handleWorkerMessage(ev) {
     }
 
     case "error": {
+      if (state.booting) {
+        handleBootFailure(msg.message || "Erreur d'execution WASM", false);
+        break;
+      }
       teardownSession();
       clearStatus();
       showError(msg.message || "Erreur d'execution WASM");
@@ -622,9 +700,11 @@ async function initWebAudio() {
     state.audioCtx = audioCtx;
   }
   if (audioCtx.state === "suspended") {
-    try {
-      await audioCtx.resume();
-    } catch (_) {}
+    // Never block launch indefinitely if the browser defers AudioContext resume.
+    await Promise.race([
+      audioCtx.resume().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 500)),
+    ]);
   }
 
   const worker = ensureWorker();
@@ -638,10 +718,8 @@ async function initWebAudio() {
         outputChannelCount: [2],
       });
       workletNode.connect(audioCtx.destination);
-      const channel = new MessageChannel();
-      workletNode.port.postMessage({ type: "connect", port: channel.port1 }, [channel.port1]);
-      worker.postMessage({ type: "audio-port", port: channel.port2 }, [channel.port2]);
       state.workletNode = workletNode;
+      connectAudioWorkletToWorker(worker);
       return Math.round(audioCtx.sampleRate || 48000);
     } catch (err) {
       console.warn("[sgre-web] AudioWorklet unavailable, falling back to ScriptProcessorNode:", err);
@@ -1393,9 +1471,110 @@ function recreateFreshCanvas() {
 
 function computeCanvasPhysicalSize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.max(1, Math.round(window.innerWidth * dpr));
-  const h = Math.max(1, Math.round(window.innerHeight * dpr));
+  let w = Math.max(1, Math.round(window.innerWidth * dpr));
+  let h = Math.max(1, Math.round(window.innerHeight * dpr));
+  // Cap physical swapchain at 2560x1440 (virtual scene is 1920x1080) to stay well within mobile
+  // and WebGL2 `MAX_TEXTURE_SIZE` limits without sacrificing sharpness.
+  if (w > MAX_CANVAS_W || h > MAX_CANVAS_H) {
+    const scale = Math.min(MAX_CANVAS_W / w, MAX_CANVAS_H / h);
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+  }
   return { width: w, height: h };
+}
+
+function armBootWatchdog(timeoutMs) {
+  clearBootWatchdog();
+  state.bootWatchdogTimer = setTimeout(() => {
+    state.bootWatchdogTimer = null;
+    if (!state.booting) return;
+    const secs = Math.round(timeoutMs / 1000);
+    handleBootFailure(`Delai depasse (${secs} s) a l'etape ${state.bootPct}%`, true);
+  }, timeoutMs);
+}
+
+function startBootAttempt(forceWebgl2) {
+  const boot = state.bootSession;
+  if (!boot) return;
+  const { session, sampleRate, initialSavesJson } = boot;
+
+  state.booting = true;
+  state.bootForceWebgl2 = forceWebgl2;
+  state.bootStage = "wasm";
+  state.bootPct = 92;
+
+  const canvas = recreateFreshCanvas();
+  const { width, height } = computeCanvasPhysicalSize();
+  state.canvasWidth = width;
+  state.canvasHeight = height;
+  canvas.width = width;
+  canvas.height = height;
+
+  const offscreen = canvas.transferControlToOffscreen();
+  const worker = ensureWorker();
+  connectAudioWorkletToWorker(worker);
+
+  armBootWatchdog(forceWebgl2 ? BOOT_FALLBACK_TIMEOUT_MS : BOOT_GPU_TIMEOUT_MS);
+
+  // Do not transfer `session.preloaded` ArrayBuffers on attempt 1 so a WebGPU -> WebGL2 fallback
+  // still has all preloaded archive indices intact without re-fetching them over the network.
+  worker.postMessage(
+    {
+      type: "boot",
+      canvas: offscreen,
+      width,
+      height,
+      seed: session.seed,
+      language: session.language,
+      sampleRate,
+      localFiles: session.localFiles,
+      httpRanges: session.httpRanges,
+      preloaded: session.preloaded,
+      initialSavesJson,
+      volume: state.volume,
+      muted: state.muted,
+      forceWebgl2,
+    },
+    [offscreen]
+  );
+}
+
+function handleBootFailure(reason, isTimeout) {
+  clearBootWatchdog();
+  const stage = state.bootStage || "init";
+  const pct = state.bootPct || 92;
+
+  // Automatic fallback from WebGPU to WebGL2 if GPU init fails or times out on the first attempt.
+  const canFallbackToWebgl2 =
+    !state.bootForceWebgl2 &&
+    state.bootSession !== null &&
+    (stage === "gpu" || (isTimeout && stage !== "boot"));
+
+  if (canFallbackToWebgl2) {
+    console.warn(`[sgre-web] GPU boot failed/timed out at ${pct}% (${stage}): ${reason}; falling back to WebGL2`);
+    terminateWorker("Bascule WebGPU -> WebGL2");
+    setStatus("WebGPU lent ou indisponible, bascule automatique sur WebGL2...", 94);
+    try {
+      startBootAttempt(true);
+    } catch (err) {
+      state.booting = false;
+      state.bootSession = null;
+      teardownSession();
+      clearStatus();
+      showError(`Echec bascule WebGL2 (etape ${pct}%) : ${err && err.message ? err.message : String(err)}`);
+    }
+    return;
+  }
+
+  state.booting = false;
+  state.bootSession = null;
+  if (isTimeout) {
+    terminateWorker("Timeout demarrage");
+  }
+  teardownSession();
+  clearStatus();
+  const stageLabel = stage === "wasm" ? "93% WASM" : stage === "gpu" ? "95% GPU" : stage === "boot" ? "98% script/main.nut" : `${pct}%`;
+  showError(`Echec du demarrage (etape ${stageLabel}) : ${reason}`);
 }
 
 function setupCanvasResizeObserver() {
@@ -1445,44 +1624,14 @@ async function launchGame(mode) {
     const initialSavesJson = await exportSavesFromBrowserStorage();
 
     setStatus("Initialisation WebGPU / WebGL2 et demarrage de script/main.nut...", 92);
-    const canvas = recreateFreshCanvas();
-    const { width, height } = computeCanvasPhysicalSize();
-    state.canvasWidth = width;
-    state.canvasHeight = height;
-    canvas.width = width;
-    canvas.height = height;
-
-    const offscreen = canvas.transferControlToOffscreen();
-    const worker = ensureWorker();
-
-    const transfers = [offscreen];
-    const seenBuffers = new Set();
-    for (const arr of session.preloaded.values()) {
-      if (arr.byteLength > 0 && !seenBuffers.has(arr.buffer)) {
-        seenBuffers.add(arr.buffer);
-        transfers.push(arr.buffer);
-      }
-    }
-
-    worker.postMessage(
-      {
-        type: "boot",
-        canvas: offscreen,
-        width,
-        height,
-        seed: session.seed,
-        language: session.language,
-        sampleRate,
-        localFiles: session.localFiles,
-        httpRanges: session.httpRanges,
-        preloaded: session.preloaded,
-        initialSavesJson,
-        volume: state.volume,
-        muted: state.muted,
-      },
-      transfers
-    );
+    state.bootSession = { session, sampleRate, initialSavesJson };
+    const params = new URLSearchParams(window.location.search);
+    const forceWebgl2 = params.get("webgl2") === "1" || params.get("forceWebgl2") === "1";
+    startBootAttempt(forceWebgl2);
   } catch (err) {
+    clearBootWatchdog();
+    state.booting = false;
+    state.bootSession = null;
     closeWebAudio();
     clearStatus();
     showError(err && err.message ? err.message : String(err));
@@ -1492,6 +1641,9 @@ async function launchGame(mode) {
 }
 
 function teardownSession() {
+  clearBootWatchdog();
+  state.booting = false;
+  state.bootSession = null;
   state.running = false;
   if (state.videoRafId !== null) {
     cancelAnimationFrame(state.videoRafId);

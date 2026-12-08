@@ -274,9 +274,36 @@ pub fn classify_http_range_response(
     }
 }
 
+/// Maximum browser swapchain edge length in physical pixels (the virtual scene is `1920x1080`).
+pub const MAX_WEB_SURFACE_DIM: u32 = 2560;
+
+/// Clamps swapchain `(width, height)` to `[1, max_dim]` while preserving aspect ratio when scaled.
+pub fn clamp_surface_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let cap = max_dim.max(1);
+    let w = width.max(1);
+    let h = height.max(1);
+    let largest = w.max(h);
+    if largest <= cap {
+        return (w, h);
+    }
+    let scale = (cap as f64) / (largest as f64);
+    let nw = ((w as f64) * scale).round().clamp(1.0, cap as f64) as u32;
+    let nh = ((h as f64) * scale).round().clamp(1.0, cap as f64) as u32;
+    (nw, nh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_surface_dims_preserves_aspect_and_respects_bounds() {
+        assert_eq!(clamp_surface_dims(0, 0, 2560), (1, 1));
+        assert_eq!(clamp_surface_dims(1920, 1080, 2560), (1920, 1080));
+        assert_eq!(clamp_surface_dims(3840, 2160, 2560), (2560, 1440));
+        assert_eq!(clamp_surface_dims(2560, 1440, 2048), (2048, 1152));
+        assert_eq!(clamp_surface_dims(1440, 3200, 2560), (1152, 2560));
+    }
 
     #[test]
     fn extract_seed_finds_marker_with_padding() {

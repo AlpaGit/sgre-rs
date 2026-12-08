@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
-use js_sys::{Array, Map, Reflect, Uint8Array};
+use js_sys::{Array, Map, Object, Reflect, Uint8Array};
 use m2_host::{Host, HostConfig};
 use m2_render::{Renderer, RendererConfig};
 use wasm_bindgen::prelude::*;
-use web_sys::{File, HtmlCanvasElement, OffscreenCanvas};
+use web_sys::{DedicatedWorkerGlobalScope, File, HtmlCanvasElement, OffscreenCanvas};
 
 use crate::audio::WebAudioBridge;
 use crate::input::WebInputState;
 use crate::save_store::{SharedWebSaveStore, WebSaveStore};
-use crate::seed::extract_seed_from_exe_bytes;
+use crate::seed::{MAX_WEB_SURFACE_DIM, clamp_surface_dims, extract_seed_from_exe_bytes};
 use crate::video::{
     MovieDirective, MovieTracker, decrypt_mkv_chunk_in_place, derive_mkv_key_bytes,
     directives_to_json,
@@ -26,11 +26,50 @@ const WEB_VFS_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Bounded GPU texture cache for browser tabs / mobile GPUs (192 MiB).
 const WEB_VRAM_BUDGET_BYTES: usize = 192 * 1024 * 1024;
 
-/// Installs a lightweight panic hook that logs panics to `console.error` with zero extra crates.
+/// Posts a structured message to the main thread when running inside a dedicated Web Worker.
+fn post_worker_message(msg: &Object) {
+    if let Ok(scope) = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>() {
+        let _ = scope.post_message(msg);
+    }
+}
+
+/// Posts a boot progress update (`{ type: "progress", stage, pct, text }`) from inside the Worker.
+fn post_worker_progress(stage: &str, pct: u32, text: &str) {
+    let obj = Object::new();
+    let _ = Reflect::set(
+        &obj,
+        &JsValue::from_str("type"),
+        &JsValue::from_str("progress"),
+    );
+    let _ = Reflect::set(&obj, &JsValue::from_str("stage"), &JsValue::from_str(stage));
+    let _ = Reflect::set(
+        &obj,
+        &JsValue::from_str("pct"),
+        &JsValue::from_f64(f64::from(pct)),
+    );
+    let _ = Reflect::set(&obj, &JsValue::from_str("text"), &JsValue::from_str(text));
+    post_worker_message(&obj);
+}
+
+/// Installs a lightweight panic hook that logs panics to `console.error` AND notifies the main
+/// thread (`{ type: "error", message }`) so a panic inside an `async fn` never hangs a Promise.
 #[wasm_bindgen]
 pub fn init_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        web_sys::console::error_1(&JsValue::from_str(&format!("[sgre-web panic] {info}")));
+        let msg = format!("[sgre-web panic] {info}");
+        web_sys::console::error_1(&JsValue::from_str(&msg));
+        let obj = Object::new();
+        let _ = Reflect::set(
+            &obj,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("error"),
+        );
+        let _ = Reflect::set(
+            &obj,
+            &JsValue::from_str("message"),
+            &JsValue::from_str(&msg),
+        );
+        post_worker_message(&obj);
     }));
 }
 
@@ -99,6 +138,7 @@ impl WasmRuntime {
         http_ranges: &Map,
         preloaded: &Map,
         initial_saves_json: &str,
+        force_webgl2: bool,
     ) -> Result<WasmRuntime, JsValue> {
         init_panic_hook();
         let target = wgpu::SurfaceTarget::OffscreenCanvas(canvas);
@@ -113,6 +153,7 @@ impl WasmRuntime {
             http_ranges,
             preloaded,
             initial_saves_json,
+            force_webgl2,
         )
         .await
     }
@@ -132,6 +173,7 @@ impl WasmRuntime {
         http_ranges: &Map,
         preloaded: &Map,
         initial_saves_json: &str,
+        force_webgl2: bool,
     ) -> Result<WasmRuntime, JsValue> {
         init_panic_hook();
         let target = wgpu::SurfaceTarget::Canvas(canvas);
@@ -146,6 +188,7 @@ impl WasmRuntime {
             http_ranges,
             preloaded,
             initial_saves_json,
+            force_webgl2,
         )
         .await
     }
@@ -169,6 +212,13 @@ impl WasmRuntime {
         if width == 0 || height == 0 {
             return;
         }
+        let max_dim = self
+            .renderer
+            .device()
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_WEB_SURFACE_DIM);
+        let (width, height) = clamp_surface_dims(width, height, max_dim);
         if self.surface_config.width == width && self.surface_config.height == height {
             return;
         }
@@ -431,16 +481,25 @@ impl WasmRuntime {
         http_ranges: &Map,
         preloaded: &Map,
         initial_saves_json: &str,
+        force_webgl2: bool,
     ) -> Result<Self, JsValue> {
         let width = width.max(1);
         let height = height.max(1);
 
-        // Automatic WebGPU detection with transparent WebGL2 fallback before touching the canvas.
-        let instance = wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
-            ..Default::default()
-        })
-        .await;
+        // When `force_webgl2` is requested (for example after a WebGPU watchdog timeout or
+        // adapter error), instantiate the GL backend directly without touching `navigator.gpu`.
+        let instance = if force_webgl2 {
+            wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::GL,
+                ..Default::default()
+            })
+        } else {
+            wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
+                ..Default::default()
+            })
+            .await
+        };
 
         let surface = instance.create_surface(target).map_err(|e| {
             JsValue::from_str(&format!("failed to create wgpu canvas surface: {e}"))
@@ -454,7 +513,11 @@ impl WasmRuntime {
             })
             .await
             .ok_or_else(|| {
-                JsValue::from_str("no compatible WebGPU or WebGL2 graphics adapter available")
+                JsValue::from_str(if force_webgl2 {
+                    "no compatible WebGL2 graphics adapter available"
+                } else {
+                    "no compatible WebGPU or WebGL2 graphics adapter available"
+                })
             })?;
 
         let adapter_info = adapter.get_info();
@@ -499,11 +562,17 @@ impl WasmRuntime {
             caps.present_modes[0]
         };
 
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_WEB_SURFACE_DIM);
+        let (surf_w, surf_h) = clamp_surface_dims(width, height, max_dim);
+
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width,
-            height,
+            width: surf_w,
+            height: surf_h,
             present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: Vec::new(),
@@ -536,6 +605,8 @@ impl WasmRuntime {
             "RGBA8"
         };
         let backend_info = format!("{backend_name} ({tex_mode})");
+
+        post_worker_progress("boot", 98, "Demarrage du jeu (script/main.nut)...");
 
         let provider = build_archive_provider(local_files, http_ranges, preloaded)?;
         let mut raw_store = WebSaveStore::new();

@@ -12,6 +12,20 @@ import initWasm, {
 
 const STREAM_DECRYPT_CHUNK = 4 * 1024 * 1024; // 4 MiB chunk for encrypted WebM -> Blob
 
+self.addEventListener("error", (ev) => {
+  const msg = ev.message || (ev.error && String(ev.error)) || "Erreur interne Worker";
+  self.postMessage({ type: "error", message: msg });
+});
+
+self.addEventListener("unhandledrejection", (ev) => {
+  const reason = ev.reason;
+  const msg =
+    reason && typeof reason === "object" && reason.message
+      ? reason.message
+      : String(reason || "Promise rejetee dans le Worker");
+  self.postMessage({ type: "error", message: msg });
+});
+
 let wasmReady = false;
 let runtime = null;
 let running = false;
@@ -178,6 +192,13 @@ self.onmessage = async (ev) => {
       }
 
       case "boot": {
+        const forceWebgl2 = Boolean(msg.forceWebgl2);
+        self.postMessage({
+          type: "progress",
+          stage: "wasm",
+          pct: 93,
+          text: "Chargement du module WebAssembly...",
+        });
         await ensureWasm();
         // Keep the AudioWorklet MessagePort established right before `boot` alive.
         stopRuntime(false);
@@ -186,6 +207,14 @@ self.onmessage = async (ev) => {
         const httpRanges = msg.httpRanges instanceof Map ? msg.httpRanges : new Map();
         const preloaded = msg.preloaded instanceof Map ? msg.preloaded : new Map();
 
+        self.postMessage({
+          type: "progress",
+          stage: "gpu",
+          pct: 95,
+          text: forceWebgl2
+            ? "Initialisation GPU (WebGL2)..."
+            : "Initialisation GPU (WebGPU / WebGL2)...",
+        });
         runtime = await WasmRuntime.create_offscreen(
           msg.canvas,
           msg.width,
@@ -196,7 +225,8 @@ self.onmessage = async (ev) => {
           localFiles,
           httpRanges,
           preloaded,
-          msg.initialSavesJson || ""
+          msg.initialSavesJson || "",
+          forceWebgl2
         );
 
         runtime.set_user_volume(typeof msg.volume === "number" ? msg.volume : 0.85);

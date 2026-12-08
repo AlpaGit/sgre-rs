@@ -21,6 +21,12 @@ class SgrePcmProcessor extends AudioWorkletProcessor {
       const msg = ev.data;
       if (!msg) return;
       if (msg.type === "connect" && msg.port) {
+        if (this.workerPort) {
+          try {
+            this.workerPort.close();
+          } catch (_) {}
+        }
+        this.inFlight = false;
         this.workerPort = msg.port;
         this.workerPort.onmessage = (wEv) => this.handleWorkerMessage(wEv.data);
         this.requestMore();

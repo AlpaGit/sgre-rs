@@ -1994,4 +1994,126 @@ mod sgre_real {
             );
         }
     }
+
+    #[test]
+    fn reboot_with_existing_syssave_from_new_game_reaches_title_cleanly() {
+        let Some(root) = sgre_root_dir() else {
+            eprintln!("SGRE_DIR not set; skipping syssave reboot regression test");
+            return;
+        };
+        struct SharedStore(std::rc::Rc<std::cell::RefCell<MemorySaveStore>>);
+        impl m2_host::SaveStore for SharedStore {
+            fn load(
+                &self,
+                segment: &str,
+                file_id: &str,
+            ) -> m2_host::Result<Option<std::sync::Arc<[u8]>>> {
+                self.0.borrow().load(segment, file_id)
+            }
+            fn save(&mut self, segment: &str, file_id: &str, data: &[u8]) -> m2_host::Result<()> {
+                self.0.borrow_mut().save(segment, file_id, data)
+            }
+            fn delete(&mut self, segment: &str, file_id: &str) -> m2_host::Result<()> {
+                self.0.borrow_mut().delete(segment, file_id)
+            }
+            fn exists(&self, segment: &str, file_id: &str) -> bool {
+                self.0.borrow().exists(segment, file_id)
+            }
+        }
+
+        let seed = resolve_sgre_seed(&root);
+        let data_dir = root.join("wind3d11data");
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(MemorySaveStore::new()));
+
+        // Session 1: boot cleanly, reach title (writes syssave), then start NEW GAME.
+        {
+            let mut cfg = HostConfig::new(&seed);
+            cfg.steam_os = true;
+            cfg.language = String::from("en");
+            cfg.headless_movie_duration_ms = 2000.0;
+            let mut host = Host::new(
+                cfg,
+                Box::new(FsArchiveProvider::new(&data_dir)),
+                Box::new(SharedStore(std::rc::Rc::clone(&shared))),
+            );
+            host.boot().expect("session 1 boot");
+            let mut reached = false;
+            for f in 0..900 {
+                let keys = if f >= 200 && f % 60 == 0 {
+                    m2_host::key::A
+                } else {
+                    0
+                };
+                host.step(FrameInput {
+                    keys,
+                    ..FrameInput::default()
+                })
+                .expect("session 1 step to title");
+                if host
+                    .snapshot()
+                    .motions
+                    .iter()
+                    .any(|m| m.chara == "topmenu" && m.motion == "show_org" && !m.playing)
+                {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "session 1 must reach title screen");
+            // Press A to start NEW GAME and let it save updated syssave + enter prologue.
+            for f in 0..240 {
+                let keys = if f == 0 { m2_host::key::A } else { 0 };
+                host.step(FrameInput {
+                    keys,
+                    ..FrameInput::default()
+                })
+                .expect("session 1 start new game");
+            }
+        }
+        assert!(
+            !shared.borrow().is_empty(),
+            "session 1 must persist at least one real syssave blob before reboot"
+        );
+
+        // Session 2: cold boot a fresh Host with the populated syssave store; must never panic or hang.
+        {
+            let mut cfg = HostConfig::new(&seed);
+            cfg.steam_os = true;
+            cfg.language = String::from("en");
+            cfg.headless_movie_duration_ms = 2000.0;
+            let mut host2 = Host::new(
+                cfg,
+                Box::new(FsArchiveProvider::new(&data_dir)),
+                Box::new(SharedStore(std::rc::Rc::clone(&shared))),
+            );
+            host2.boot().expect("session 2 boot with existing syssave");
+            let mut reached = false;
+            for f in 0..900 {
+                let keys = if f >= 200 && f % 60 == 0 {
+                    m2_host::key::A
+                } else {
+                    0
+                };
+                host2
+                    .step(FrameInput {
+                        keys,
+                        ..FrameInput::default()
+                    })
+                    .expect("session 2 step to title");
+                if host2
+                    .snapshot()
+                    .motions
+                    .iter()
+                    .any(|m| m.chara == "topmenu" && m.motion == "show_org" && !m.playing)
+                {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(
+                reached,
+                "session 2 with existing syssave must reach title screen without hanging"
+            );
+        }
+    }
 }
